@@ -1,11 +1,13 @@
 // Package tui is the terminal dashboard: four always-visible panels in the style
-// of btop. The Gap panel leads, then the cumulative usage chart with a cursor,
-// then the per-Source breakdown beside one merged decision timeline.
+// of btop. The Gap panel leads, then the Gap over Elapsed time beside the
+// per-Source breakdown, then one timeline column per Project. The chart cursor
+// and every timeline column follow one shared Elapsed time point.
 package tui
 
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -58,16 +60,14 @@ type tickMsg struct{}
 type Model struct {
 	collect func() collect.Snapshot
 
-	snap    *collect.Snapshot
-	at      time.Time
-	moments []time.Time
+	snap *collect.Snapshot
+	at   time.Time
 
 	width, height int
 	metric        int
-	cursor        int
-	follow        bool // cursor tracks the newest moment as data arrives
+	point         time.Duration // the shared time point, as Elapsed time
+	follow        bool          // point tracks the newest stop as data arrives
 	hidden        map[string]bool
-	scroll        int
 
 	now func() time.Time // wall clock for the Burn rate and sparklines
 }
@@ -83,23 +83,19 @@ func (m Model) fetch() tea.Cmd {
 	return func() tea.Msg { return snapshotMsg{snap: c(), at: time.Now()} }
 }
 
-func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	next, cmd := m.update(msg)
-	// Filters, new snapshots and resizes all change how far the timeline can scroll.
-	next.scroll = min(next.scroll, next.maxScroll())
-	return next, cmd
-}
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) { return m.update(msg) }
 
 func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		m.point = m.clamp(m.point)
 	case snapshotMsg:
 		m.snap, m.at = &msg.snap, msg.at
-		m.moments = momentsOf(msg.snap)
-		if m.follow || m.cursor >= len(m.moments) {
-			m.cursor = len(m.moments) - 1
+		if m.follow {
+			m.point = m.newest()
 		}
+		m.point = m.clamp(m.point)
 		return m, tea.Tick(refreshEvery, func(time.Time) tea.Msg { return tickMsg{} })
 	case tickMsg:
 		return m, m.fetch()
@@ -116,23 +112,13 @@ func (m Model) key(k tea.KeyMsg) (Model, tea.Cmd) {
 	case "m":
 		m.metric = (m.metric + 1) % len(metrics)
 	case "left", "h":
-		if m.cursor > 0 {
-			m.cursor--
-		}
-		m.follow = false
+		m = m.moveTo(before(m.callStops(), m.point))
 	case "right", "l":
-		if m.cursor < len(m.moments)-1 {
-			m.cursor++
-		}
-		m.follow = m.cursor == len(m.moments)-1
+		m = m.moveTo(after(m.callStops(), m.point))
 	case "up", "k":
-		if m.scroll > 0 {
-			m.scroll--
-		}
+		m = m.moveTo(after(m.eventStops(), m.point))
 	case "down", "j":
-		if m.scroll < m.maxScroll() {
-			m.scroll++
-		}
+		m = m.moveTo(before(m.eventStops(), m.point))
 	default:
 		if len(s) == 1 && s[0] >= '1' && int(s[0]-'1') < len(kinds) {
 			// Copy, so earlier Model values handed out by Update keep their own filter.
@@ -156,59 +142,101 @@ func (m Model) View() string {
 		return "載入中…"
 	}
 	l := m.layout()
-	sw := m.sourcesWidth()
+	cw := m.chartWidth()
 	return lipgloss.JoinVertical(lipgloss.Left,
 		m.header(),
 		m.gapPanel(),
-		m.chartPanel(l.chart),
-		lipgloss.JoinHorizontal(lipgloss.Top, m.sourcesPanel(sw, l.bottom), m.timelinePanel(m.width-sw, l.bottom)),
+		lipgloss.JoinHorizontal(lipgloss.Top, m.chartPanel(cw, l.middle), m.sourcesPanel(m.width-cw, l.middle)),
+		m.timelinePanel(m.width, l.bottom),
 	)
 }
 
 func (m Model) header() string {
 	return ansi.Truncate(bold.Render("Session dashboard")+muted.Render(fmt.Sprintf(
-		"   base %s · 更新於 %s · 每 5 秒更新 · m 切換指標 · ←/→ 游標 · q 離開",
-		m.snap.Base, m.at.Local().Format("15:04:05"))), m.width, "…")
+		"   更新於 %s · 每 5 秒更新 · m 切換指標 · ←/→ 呼叫 · ↑/↓ 事件 · q 離開 · base %s",
+		m.at.Local().Format("15:04:05"), m.snap.Base)), m.width, "…")
 }
 
 func (m Model) color(i int) lipgloss.Style {
 	return lipgloss.NewStyle().Foreground(slots[i%len(slots)])
 }
 
-func (m Model) chartPanel(h int) string {
-	title := "2 累計 · " + metrics[m.metric].label
-	if len(m.moments) == 0 {
-		return panel(m.width, h, title, "", disclaimer, []string{muted.Render("還沒有 token 用量")})
+const chartTitle = "2 走勢 · "
+
+func (m Model) chartPanel(w, h int) string {
+	title := chartTitle + metrics[m.metric].label
+	foot := ""
+	if m.disclaimerOnChart() {
+		foot = disclaimer
 	}
-	return panel(m.width, h, title, m.readout(), disclaimer, strings.Split(m.chart(m.width-4, h-2), "\n"))
+	if len(m.callStops()) == 0 {
+		return panel(w, h, title, "", foot, []string{muted.Render("還沒有 token 用量")})
+	}
+	budget := w - 4 - (ansi.StringWidth(title) + 2) - 2 // what the title leaves on the top border
+	return panel(w, h, title, m.readout(budget), foot, strings.Split(m.chart(w-4, h-2), "\n"))
 }
 
 // disclaimer keeps the Weighted total from being read as a bill.
 const disclaimer = "加權 = 輸入×1 + 寫入快取×1.25 + 讀取快取×0.1 + 輸出×5 · 依 Opus 價格比例估算，不是帳單"
 
+// disclaimerOnChart is whether the disclaimer fits the chart's bottom border;
+// otherwise it goes on the Gap panel's.
+func (m Model) disclaimerOnChart() bool {
+	return ansi.StringWidth(disclaimer)+2 <= m.chartWidth()-4
+}
+
+// epoch places Elapsed time on the chart's time axis.
+var epoch = time.Unix(0, 0)
+
+// chart plots each non-Baseline Project's cumulative total minus the Baseline's,
+// read at the same Elapsed time, or each Project's own total without a Baseline.
 func (m Model) chart(w, h int) string {
-	lo, hi := m.moments[0], m.moments[len(m.moments)-1]
-	if !hi.After(lo) {
-		hi = lo.Add(time.Second)
-	}
-	top := 1.0
+	metric := metrics[m.metric].key
+	lo, hi := m.span()
+	base := m.baseline()
 	series := map[string][]tslc.TimePoint{}
-	for _, name := range m.snap.Order {
-		pts := cumulative(m.snap.Projects[name].Rows, metrics[m.metric].key)
-		if len(pts) > 0 {
-			top = math.Max(top, pts[len(pts)-1].Value)
-			// A running total holds between calls: start each line at zero and carry it to the right edge.
-			pts = append([]tslc.TimePoint{{Time: lo, Value: 0}, {Time: pts[0].Time, Value: 0}}, pts...)
-			pts = append(pts, tslc.TimePoint{Time: hi, Value: pts[len(pts)-1].Value})
+	bottom, top := 0.0, 0.0
+	for i, name := range m.snap.Order {
+		calls := m.calls(i)
+		if calls == nil || i == base {
+			continue
+		}
+		at := []time.Duration{lo}
+		for _, c := range calls {
+			at = append(at, c.at)
+		}
+		if base >= 0 {
+			for _, c := range m.calls(base) {
+				at = append(at, c.at)
+			}
+		}
+		at = append(at, hi)
+		sort.Slice(at, func(a, b int) bool { return at[a] < at[b] })
+		var pts []tslc.TimePoint
+		for _, e := range at {
+			v := upTo(calls, metric, e)
+			if base >= 0 {
+				v -= upTo(m.calls(base), metric, e)
+			}
+			bottom, top = math.Min(bottom, v), math.Max(top, v)
+			pts = append(pts, tslc.TimePoint{Time: epoch.Add(e), Value: v})
 		}
 		series[name] = pts
 	}
+	if top <= bottom {
+		top = bottom + 1
+	}
 	c := tslc.New(w, h,
-		tslc.WithTimeRange(lo, hi),
-		tslc.WithYRange(0, top),
-		tslc.WithXLabelFormatter(func(_ int, v float64) string { return time.Unix(int64(v), 0).Local().Format("15:04") }),
+		tslc.WithTimeRange(epoch.Add(lo), epoch.Add(hi)),
+		tslc.WithYRange(bottom, top),
+		tslc.WithXLabelFormatter(func(_ int, v float64) string { return elapsed(time.Duration(v) * time.Second) }),
 		tslc.WithYLabelFormatter(func(_ int, v float64) string { return human(v) }),
 	)
+	// Data sets draw in name order, so the zero line sorts first and the Projects draw over it.
+	const zero = "\x00zero"
+	c.PushDataSet(zero, tslc.TimePoint{Time: epoch.Add(lo), Value: 0})
+	c.PushDataSet(zero, tslc.TimePoint{Time: epoch.Add(hi), Value: 0})
+	c.SetDataSetStyle(zero, edge)
 	for i, name := range m.snap.Order {
 		for _, p := range series[name] {
 			c.PushDataSet(name, p)
@@ -216,40 +244,74 @@ func (m Model) chart(w, h int) string {
 		c.SetDataSetStyle(name, m.color(i))
 	}
 	c.DrawBrailleAll()
-	c.SetColumnBackgroundStyle(m.moments[m.cursor], cursor)
+	c.SetColumnBackgroundStyle(epoch.Add(m.point), cursor)
 	return c.View()
 }
 
-func (m Model) readout() string {
-	if len(m.moments) == 0 {
-		return ""
-	}
-	at := m.moments[m.cursor]
-	parts := []string{muted.Render("游標 " + at.Local().Format("15:04:05"))}
+// readout is the time point and, at it, each non-Baseline Project's difference
+// from the Baseline (or its own total without one), cut to width.
+func (m Model) readout(width int) string {
+	metric := metrics[m.metric].key
+	base := m.baseline()
+	var names, values []string
+	var colors []int
 	for i, name := range m.snap.Order {
-		v := 0.0
-		for _, p := range cumulative(m.snap.Projects[name].Rows, metrics[m.metric].key) {
-			if p.Time.After(at) {
-				break
-			}
-			v = p.Value
+		calls := m.calls(i)
+		if calls == nil {
+			continue
 		}
-		parts = append(parts, m.color(i).Render(short(name)+" "+human(v)))
+		v := upTo(calls, metric, m.point)
+		switch {
+		case base < 0:
+			values = append(values, human(v))
+		case i == base:
+			values = append(values, "基準")
+		default:
+			values = append(values, signed(v-upTo(m.calls(base), metric, m.point)))
+		}
+		names = append(names, name)
+		colors = append(colors, i)
+	}
+	at := elapsed(m.point)
+	rest := width - ansi.StringWidth(at)
+	for _, v := range values {
+		rest -= 2 + ansi.StringWidth(v) + 1 // the spaces before each part and before its value
+	}
+	parts := []string{muted.Render(at)}
+	for j, name := range fit(names, rest) {
+		parts = append(parts, m.color(colors[j]).Render(name+" "+values[j]))
 	}
 	return strings.Join(parts, "  ")
 }
 
+// fit shortens names to share width between them, letting short names keep their
+// length so the long ones get what is left.
+func fit(names []string, width int) []string {
+	order := make([]int, len(names))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return ansi.StringWidth(names[order[a]]) < ansi.StringWidth(names[order[b]]) })
+	out := make([]string, len(names))
+	for k, i := range order {
+		share := max(1, width/(len(names)-k))
+		out[i] = ansi.Truncate(names[i], min(16, share), "…")
+		width -= ansi.StringWidth(out[i])
+	}
+	return out
+}
+
 // layout is the height of each panel row; every panel fills the width it is given.
-type layout struct{ gap, chart, bottom int }
+type layout struct{ gap, middle, bottom int }
 
 func (m Model) layout() layout {
 	gap := len(m.snap.Order) + 2
 	rest := m.height - 1 - gap // the header line
-	return layout{gap: gap, chart: rest / 2, bottom: rest - rest/2}
+	return layout{gap: gap, middle: rest / 2, bottom: rest - rest/2}
 }
 
-// sourcesWidth is the Sources panel's share of the bottom row; the timeline takes the rest.
-func (m Model) sourcesWidth() int { return m.width * 2 / 5 }
+// chartWidth is the chart's share of the middle row; Sources take the rest.
+func (m Model) chartWidth() int { return m.width * 3 / 5 }
 
 func (m Model) sourcesPanel(w, h int) string {
 	metric := metrics[m.metric].key
@@ -287,98 +349,259 @@ func (m Model) chips() string {
 	return strings.Join(chips, " ")
 }
 
-// timelineSize is the timeline panel's text width and the rows its chips leave for entries.
-func (m Model) timelineSize() (w, chipRows, entryRows int) {
-	w = m.width - m.sourcesWidth() - 4
-	chipRows = lipgloss.Height(lipgloss.NewStyle().Width(w).Render(m.chips()))
-	return w, chipRows, max(0, m.layout().bottom-2-chipRows)
-}
-
-// maxScroll stops the timeline once its oldest line reaches the bottom of the panel.
-func (m Model) maxScroll() int {
-	if m.snap == nil {
-		return 0
-	}
-	w, _, rows := m.timelineSize()
-	return max(0, len(m.timelineLines(w))-rows)
-}
-
+// timelinePanel is one column per Project, each listing its shown events at or
+// before the time point, newest first, so every column's top row is the same moment.
 func (m Model) timelinePanel(w, h int) string {
-	inner, _, rows := m.timelineSize()
-	body := strings.Split(muted.Width(inner).Render(m.chips()), "\n")
-	lines := m.timelineLines(inner)
-	lines = lines[min(m.scroll, len(lines)):]
-	body = append(body, lines[:min(rows, len(lines))]...)
-	return panel(w, h, "4 時間線", "", muted.Render("↑/↓ 捲動 · 1–8 篩選"), body)
+	const sep = " │ "
+	n := len(m.snap.Order)
+	colW := max(1, (w-4-ansi.StringWidth(sep)*(n-1))/n)
+	cols := make([][]string, n)
+	for i, name := range m.snap.Order {
+		cols[i] = append([]string{m.color(i).Bold(true).Render(name)}, m.column(i, colW)...)
+	}
+	var body []string
+	for r := range max(0, h-2) {
+		var cells []string
+		for _, col := range cols {
+			cell := ""
+			if r < len(col) {
+				cell = ansi.Truncate(col[r], colW, "…")
+			}
+			cells = append(cells, cell+strings.Repeat(" ", max(0, colW-ansi.StringWidth(cell))))
+		}
+		body = append(body, strings.Join(cells, edge.Render(sep)))
+	}
+	return panel(w, h, "4 時間線", muted.Render(m.chips()), muted.Render("←/→ 呼叫 · ↑/↓ 事件 · 1–8 篩選"), body)
 }
 
-// timelineLines merges every Project's shown events, newest first, wrapped to w.
-func (m Model) timelineLines(w int) []string {
-	type entry struct {
-		at      time.Time
-		project int
-		e       collect.Event
+// column is the i-th Project's timeline lines at width w.
+func (m Model) column(i, w int) []string {
+	if m.calls(i) == nil {
+		return []string{muted.Render("還沒有 transcript 資料")}
 	}
-	var entries []entry
-	for i, name := range m.snap.Order {
-		for _, e := range m.snap.Projects[name].Events {
-			if m.hidden[e.Kind] {
-				continue
-			}
-			at, _ := time.Parse(time.RFC3339Nano, e.TS) // unparseable times sort as oldest
-			entries = append(entries, entry{at, i, e})
-		}
-	}
-	sort.SliceStable(entries, func(a, b int) bool { return entries[a].at.After(entries[b].at) })
-
 	var lines []string
-	wrap := lipgloss.NewStyle().Width(w - 2)
-	for _, en := range entries {
-		label := en.e.Kind
+	wrap := lipgloss.NewStyle().Width(max(1, w-2))
+	for _, p := range m.events(i, true) {
+		if p.at > m.point {
+			continue
+		}
+		label := p.e.Kind
 		for _, k := range kinds {
-			if k.key == en.e.Kind {
+			if k.key == p.e.Kind {
 				label = k.label
 			}
 		}
-		lines = append(lines, muted.Render(clock(en.e.TS)+" ")+m.color(en.project).Render(short(m.snap.Order[en.project]))+
-			muted.Render(" "+label+" · "+en.e.Actor))
-		for _, l := range strings.Split(wrap.Render(en.e.Text), "\n") {
+		lines = append(lines, muted.Render(elapsed(p.at)+" "+label+" · "+p.e.Actor))
+		for _, l := range strings.Split(wrap.Render(p.e.Text), "\n") {
 			lines = append(lines, "  "+l)
 		}
 	}
 	return lines
 }
 
-// momentsOf is every distinct time any Project made an API call, in order: the cursor's stops.
-func momentsOf(s collect.Snapshot) []time.Time {
-	seen := map[int64]bool{}
-	var out []time.Time
-	for _, name := range s.Order {
-		for _, r := range s.Projects[name].Rows {
-			t, err := time.Parse(time.RFC3339Nano, r.TS)
-			if err != nil || seen[t.UnixNano()] {
-				continue
-			}
-			seen[t.UnixNano()] = true
-			out = append(out, t)
+// call is one API call placed on its Project's Elapsed time.
+type call struct {
+	at    time.Duration
+	usage collect.Usage
+}
+
+// origin is a Project's first API call, the zero of its Elapsed time.
+func origin(p collect.ProjectData) (time.Time, bool) {
+	var first time.Time
+	ok := false
+	for _, r := range p.Rows {
+		t, err := time.Parse(time.RFC3339Nano, r.TS)
+		if err == nil && (!ok || t.Before(first)) {
+			first, ok = t, true
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Before(out[j]) })
+	return first, ok
+}
+
+// calls is the i-th Project's API calls in Elapsed time order, or nil without any.
+func (m Model) calls(i int) []call {
+	p := m.snap.Projects[m.snap.Order[i]]
+	o, ok := origin(p)
+	if !ok {
+		return nil
+	}
+	var out []call
+	for _, r := range p.Rows {
+		if t, err := time.Parse(time.RFC3339Nano, r.TS); err == nil {
+			out = append(out, call{t.Sub(o), r.Usage})
+		}
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].at < out[b].at })
 	return out
 }
 
-func cumulative(rows []collect.Row, metric string) []tslc.TimePoint {
-	var out []tslc.TimePoint
-	acc := 0.0
-	for _, r := range rows {
-		t, err := time.Parse(time.RFC3339Nano, r.TS)
-		if err != nil {
+// upTo is the cumulative total in metric of the calls at or before e.
+func upTo(calls []call, metric string, e time.Duration) float64 {
+	v := 0.0
+	for _, c := range calls {
+		if c.at > e {
+			break
+		}
+		v += value(c.usage, metric)
+	}
+	return v
+}
+
+// placed is one timeline event on its Project's Elapsed time.
+type placed struct {
+	at time.Duration
+	e  collect.Event
+}
+
+// events is the i-th Project's events on its Elapsed time, newest first, with
+// hidden kinds left out when shownOnly. A Project without calls has none placed.
+func (m Model) events(i int, shownOnly bool) []placed {
+	p := m.snap.Projects[m.snap.Order[i]]
+	o, ok := origin(p)
+	if !ok {
+		return nil
+	}
+	var out []placed
+	for _, e := range p.Events {
+		t, err := time.Parse(time.RFC3339Nano, e.TS)
+		if err != nil || (shownOnly && m.hidden[e.Kind]) {
 			continue
 		}
-		acc += value(r.Usage, metric)
-		out = append(out, tslc.TimePoint{Time: t, Value: acc})
+		out = append(out, placed{t.Sub(o), e})
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].at > out[b].at })
+	return out
+}
+
+// callStops are the time point's stops for ←/→: every distinct Elapsed time of any call.
+func (m Model) callStops() []time.Duration {
+	var at []time.Duration
+	for i := range m.snap.Order {
+		for _, c := range m.calls(i) {
+			at = append(at, c.at)
+		}
+	}
+	return distinct(at)
+}
+
+// eventStops are the time point's stops for ↑/↓: every distinct Elapsed time of any shown event.
+func (m Model) eventStops() []time.Duration { return m.eventTimes(true) }
+
+func (m Model) eventTimes(shownOnly bool) []time.Duration {
+	var at []time.Duration
+	for i := range m.snap.Order {
+		for _, e := range m.events(i, shownOnly) {
+			at = append(at, e.at)
+		}
+	}
+	return distinct(at)
+}
+
+func distinct(at []time.Duration) []time.Duration {
+	sort.Slice(at, func(a, b int) bool { return at[a] < at[b] })
+	out := at[:0]
+	for i, e := range at {
+		if i == 0 || e != at[i-1] {
+			out = append(out, e)
+		}
 	}
 	return out
+}
+
+// newest is the latest stop of either kind, where a following time point sits.
+func (m Model) newest() time.Duration {
+	if m.snap == nil {
+		return 0
+	}
+	all := append(m.callStops(), m.eventStops()...)
+	if len(all) == 0 {
+		return 0
+	}
+	return slices.Max(all)
+}
+
+// clamp keeps the time point within the range of stops.
+func (m Model) clamp(e time.Duration) time.Duration {
+	if m.snap == nil {
+		return e
+	}
+	all := append(m.callStops(), m.eventStops()...)
+	if len(all) == 0 {
+		return 0
+	}
+	return min(max(e, slices.Min(all)), slices.Max(all))
+}
+
+// span is the chart's Elapsed time range: every call and event, shown or not,
+// so hiding kinds never rescales the chart.
+func (m Model) span() (lo, hi time.Duration) {
+	all := append(m.callStops(), m.eventTimes(false)...)
+	all = append(all, m.point)
+	lo, hi = slices.Min(all), slices.Max(all)
+	if hi-lo < time.Second {
+		hi = lo + time.Second
+	}
+	return lo, hi
+}
+
+// moveTo puts the time point at e when there is a stop to move to. Reaching the
+// newest stop resumes following.
+func (m Model) moveTo(e time.Duration, ok bool) Model {
+	if ok {
+		m.point = e
+		m.follow = e == m.newest()
+	}
+	return m
+}
+
+// before is the latest stop earlier than e.
+func before(stops []time.Duration, e time.Duration) (time.Duration, bool) {
+	for i := len(stops) - 1; i >= 0; i-- {
+		if stops[i] < e {
+			return stops[i], true
+		}
+	}
+	return 0, false
+}
+
+// after is the earliest stop later than e.
+func after(stops []time.Duration, e time.Duration) (time.Duration, bool) {
+	for _, s := range stops {
+		if s > e {
+			return s, true
+		}
+	}
+	return 0, false
+}
+
+// baseline is the index of the Project with the lowest total in the current
+// Metric among those with a call (the earliest on a tie), or -1 without one or
+// with fewer than two Projects.
+func (m Model) baseline() int {
+	totals, called := m.totals()
+	return baselineOf(totals, called)
+}
+
+func (m Model) totals() (totals []float64, called []bool) {
+	metric := metrics[m.metric].key
+	for i, name := range m.snap.Order {
+		totals = append(totals, total(m.snap.Projects[name], metric))
+		called = append(called, m.calls(i) != nil)
+	}
+	return totals, called
+}
+
+func baselineOf(totals []float64, called []bool) int {
+	if len(totals) < 2 {
+		return -1
+	}
+	base := -1
+	for i, t := range totals {
+		if called[i] && (base < 0 || t < totals[base]) {
+			base = i
+		}
+	}
+	return base
 }
 
 func value(u collect.Usage, metric string) float64 {
@@ -405,12 +628,25 @@ func human(n float64) string {
 	return fmt.Sprint(math.Round(n))
 }
 
-func clock(ts string) string {
-	t, err := time.Parse(time.RFC3339Nano, ts)
-	if err != nil {
-		return ts
+// signed is a difference with its sign, so a Baseline ahead reads as negative.
+func signed(n float64) string {
+	if n < 0 {
+		return "-" + human(-n)
 	}
-	return t.Local().Format("15:04:05")
+	return "+" + human(n)
+}
+
+// elapsed formats Elapsed time as +m:ss, or +h:mm:ss from an hour on.
+func elapsed(d time.Duration) string {
+	sign := "+"
+	if d < 0 {
+		sign, d = "-", -d
+	}
+	s := int(d / time.Second)
+	if s >= 3600 {
+		return fmt.Sprintf("%s%d:%02d:%02d", sign, s/3600, s/60%60, s%60)
+	}
+	return fmt.Sprintf("%s%d:%02d", sign, s/60, s%60)
 }
 
 // short cuts a Project name where it shares a line with other text.
@@ -471,21 +707,17 @@ func total(p collect.ProjectData, metric string) float64 {
 	return t
 }
 
-// gapLabels is each Project's Gap against the Baseline, the Project with the
-// lowest total (the earliest on a tie). With one Project there is no Baseline.
-func gapLabels(totals []float64) []string {
+// gapLabels is each Project's Gap against the Baseline. A Project without calls,
+// or every Project when there is no Baseline, gets none.
+func gapLabels(totals []float64, called []bool) []string {
 	out := make([]string, len(totals))
-	if len(totals) < 2 {
+	base := baselineOf(totals, called)
+	if base < 0 {
 		return out
-	}
-	base := 0
-	for i, t := range totals {
-		if t < totals[base] {
-			base = i
-		}
 	}
 	for i, t := range totals {
 		switch {
+		case !called[i]:
 		case i == base:
 			out[i] = "基準"
 		case totals[base] == 0:
@@ -499,13 +731,9 @@ func gapLabels(totals []float64) []string {
 
 func (m Model) gapPanel() string {
 	metric := metrics[m.metric].key
-	totals := make([]float64, len(m.snap.Order))
-	largest := 0.0
-	for i, name := range m.snap.Order {
-		totals[i] = total(m.snap.Projects[name], metric)
-		largest = math.Max(largest, totals[i])
-	}
-	gaps := gapLabels(totals)
+	totals, called := m.totals()
+	largest := slices.Max(append([]float64{0}, totals...))
+	gaps := gapLabels(totals, called)
 
 	const nameW, numW, gapW, burnW = 16, 8, 14, 10
 	barW := max(10, m.width-4-nameW-numW-gapW-sparkCells-burnW-5)
@@ -527,7 +755,11 @@ func (m Model) gapPanel() string {
 			pad(human(totals[i]), numW, true)+" "+pad(gaps[i], gapW, false)+" "+
 			m.color(i).Render(spark(p.Rows, metric, now))+" "+pad(burn(p.Rows, metric, now), burnW, true))
 	}
-	return panel(m.width, len(body)+2, "1 差距 · "+metrics[m.metric].label, "", "", body)
+	foot := disclaimer
+	if m.disclaimerOnChart() {
+		foot = ""
+	}
+	return panel(m.width, len(body)+2, "1 差距 · "+metrics[m.metric].label, "", foot, body)
 }
 
 // blocks is a bar of v ÷ top of w cells, with eighth blocks for the last partial cell.

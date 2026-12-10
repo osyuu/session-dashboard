@@ -27,13 +27,17 @@ Token usage converted to input-equivalent tokens by relative price, an estimate 
 _Avoid_: Cost, price, spend (as a number)
 
 **Baseline**:
-The Project with the lowest total in the current Metric; the others are compared against it.
+The Project with the lowest total in the current Metric among those with at least one API call; the others are compared against it.
 _Avoid_: Control, reference
 
 **Gap**:
-How far a Project's total exceeds the Baseline's in the current Metric, as both a ratio and a difference.
+How far a Project's total exceeds the Baseline's in the current Metric, as both a ratio and a difference; only the difference when the Baseline's total is zero.
 _Avoid_: Delta, overhead
 
 **Burn rate**:
 A Project's usage per minute in the current Metric over the last five minutes; a Project with no calls in that window is idle.
 _Avoid_: Speed, throughput
+
+**Elapsed time**:
+Time since a Project's first API call. Projects are lined up by Elapsed time, not by the clock, so efforts started at different times can be compared moment by moment; earlier events have a negative Elapsed time.
+_Avoid_: Run time, offset

@@ -1,8 +1,8 @@
 package tui
 
 import (
-	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -209,111 +209,203 @@ func TestSparklinePutsTheCurrentMinuteOnTheRight(t *testing.T) {
 	}
 }
 
-func TestCursorReadoutSitsOnTheChartBorder(t *testing.T) {
+// Elapsed times in fixedSnapshot: alpha starts at 10:00:03 and calls at +0:00, +0:03 and +0:05;
+// beta starts at 10:00:05 and calls at +0:00. alpha's commit at 10:00:15 is +0:12, the newest stop.
+// beta (weighted 1670) is the Baseline.
+func TestChartBorderReadsTheGapAtTheTimePoint(t *testing.T) {
 	m := ready()
-	if r := lineWith(t, screen(m), "2 累計"); !strings.HasPrefix(r, "╭") || !strings.Contains(r, "10:00:08") ||
-		!strings.Contains(r, "alpha 5.0k") || !strings.Contains(r, "beta 1.7k") {
-		t.Fatalf("chart border should read the latest moment 10:00:08, alpha 5.0k, beta 1.7k: %q", r)
+	if r := lineWith(t, screen(m), "2 走勢"); !strings.HasPrefix(r, "╭") || !strings.Contains(r, "+0:12") ||
+		!strings.Contains(r, "alpha +3.3k") || !strings.Contains(r, "beta 基準") {
+		t.Fatalf("chart border should read +0:12, alpha 4966 − 1670 = +3.3k, beta as Baseline: %q", r)
 	}
 
-	r := lineWith(t, screen(send(m, key("left"))), "2 累計")
-	if !strings.Contains(r, "10:00:06") || !strings.Contains(r, "alpha 3.1k") || !strings.Contains(r, "beta 1.7k") {
-		t.Fatalf("one step back should read 10:00:06, alpha 3.1k, beta 1.7k: %q", r)
+	// ← steps by calls: +0:05, then +0:03 where alpha has 3065.
+	r := lineWith(t, screen(send(m, key("left"), key("left"))), "2 走勢")
+	if !strings.Contains(r, "+0:03") || !strings.Contains(r, "alpha +1.4k") {
+		t.Fatalf("two calls back should read +0:03, alpha 3065 − 1670 = +1.4k: %q", r)
 	}
-	r = lineWith(t, screen(send(m, key("left"), key("right"))), "2 累計")
-	if !strings.Contains(r, "10:00:08") {
-		t.Fatalf("→ should bring the cursor back to 10:00:08: %q", r)
+	r = lineWith(t, screen(send(m, key("left"), key("left"), key("right"))), "2 走勢")
+	if !strings.Contains(r, "+0:05") || !strings.Contains(r, "alpha +3.3k") {
+		t.Fatalf("→ should step forward one call to +0:05: %q", r)
 	}
 
-	// Cache read at 10:00:06: alpha 3000, beta 0.
-	r = lineWith(t, screen(send(m, key("left"), key("m"))), "2 累計")
-	if !strings.Contains(r, "讀取快取") || !strings.Contains(r, "alpha 3.0k") || !strings.Contains(r, "beta 0") {
+	// Cache read at +0:03: alpha 3000, beta 0.
+	r = lineWith(t, screen(send(m, key("left"), key("left"), key("m"))), "2 走勢")
+	if !strings.Contains(r, "讀取快取") || !strings.Contains(r, "alpha +3.0k") {
 		t.Fatalf("the readout should follow the Metric: %q", r)
 	}
 }
 
-func TestTimelineMergesEveryProjectNewestFirst(t *testing.T) {
+func TestProjectsStartedAtDifferentTimesLineUpByElapsedTime(t *testing.T) {
+	// At +0:00 alpha has its first call (2760) and beta its only one (1670), two
+	// seconds apart on the wall clock.
+	m := send(ready(), key("left"), key("left"), key("left"))
+
+	if r := lineWith(t, screen(m), "2 走勢"); !strings.Contains(r, "+0:00") || !strings.Contains(r, "alpha +1.1k") {
+		t.Fatalf("at +0:00 alpha should read 2760 − 1670 = +1.1k: %q", r)
+	}
+}
+
+// topEntries is the timeline panel's first entry row: the line under the column headings.
+func topEntries(t *testing.T, s string) string {
+	t.Helper()
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if strings.Contains(line, "4 時間線") && i+2 < len(lines) {
+			return lines[i+2]
+		}
+	}
+	t.Fatalf("no timeline panel:\n%s", s)
+	return ""
+}
+
+func TestEachTimelineColumnStartsAtTheTimePoint(t *testing.T) {
 	s := screen(ready())
+	if r := lineWith(t, s, "4 時間線"); !strings.HasPrefix(r, "╭") {
+		t.Fatalf("the timeline should span the full width: %q", r)
+	}
+	heads := lineWith(t, s, "alpha", "beta")
+	if strings.Index(heads, "alpha") > strings.Index(heads, "beta") {
+		t.Fatalf("columns should be headed alpha then beta: %q", heads)
+	}
+	// At +0:12 alpha's newest is its commit; beta's only event is its directive at +0:00.
+	if r := topEntries(t, s); !strings.Contains(r, "+0:12 commit · git") || !strings.Contains(r, "+0:00 你的指示 · 你") ||
+		strings.Index(r, "commit") > strings.Index(r, "你的指示") {
+		t.Fatalf("each column's top entry should be its newest event at or before +0:12: %q", r)
+	}
+	if !strings.Contains(s, "Do the same task the other way") {
+		t.Fatalf("entry text should show under its heading:\n%s", s)
+	}
 
-	order := []string{"8fac28f feat: add reader", "Do the same task the other way", "explore the repo", "I chose Go instead of C++"}
-	last := -1
-	for _, text := range order {
-		i := strings.Index(s, text)
-		if i < 0 || i < last {
-			t.Fatalf("timeline should list %q newest first, without a tab switch:\n%s", order, s)
-		}
-		last = i
+	// Two calls back is +0:03: alpha's commit is still to come, so its delegate at +0:01 leads.
+	s = screen(send(ready(), key("left"), key("left")))
+	if r := topEntries(t, s); !strings.Contains(r, "+0:01 派工") || !strings.Contains(r, "+0:00 你的指示") {
+		t.Fatalf("at +0:03 alpha's column should start at its delegate: %q", r)
 	}
-	if r := lineWith(t, s, "10:00:05"); !strings.Contains(r, "beta") {
-		t.Fatalf("beta's directive should be prefixed with its Project name: %q", r)
-	}
-	if r := lineWith(t, s, "10:00:15"); !strings.Contains(r, "alpha") {
-		t.Fatalf("alpha's commit should be prefixed with its Project name: %q", r)
+	if strings.Contains(s, "8fac28f") {
+		t.Fatalf("events after the time point should not show:\n%s", s)
 	}
 }
 
-func TestTimelineScrollStopsAtTheOldestEvent(t *testing.T) {
-	// Thirty one-minute-apart events overflow the timeline panel at 100×30.
+func TestUpAndDownStepTheTimePointByEvents(t *testing.T) {
+	// Event stops are +0:00, +0:01 and +0:12, so ↓ from +0:12 goes to +0:01.
+	m := send(ready(), key("down"))
+	s := screen(m)
+	if r := lineWith(t, s, "2 走勢"); !strings.Contains(r, "+0:01") || !strings.Contains(r, "alpha +1.1k") {
+		t.Fatalf("↓ should move the chart readout to +0:01, alpha 2760 − 1670 = +1.1k: %q", r)
+	}
+	if r := topEntries(t, s); !strings.Contains(r, "+0:01 派工") || !strings.Contains(r, "+0:00 你的指示") {
+		t.Fatalf("↓ should move every column to +0:01: %q", r)
+	}
+	s = screen(send(m, key("down")))
+	if r := topEntries(t, s); !strings.Contains(r, "+0:00 判斷") {
+		t.Fatalf("a second ↓ should reach alpha's judgement at +0:00: %q", r)
+	}
+	if r := lineWith(t, screen(send(m, key("up"))), "2 走勢"); !strings.Contains(r, "+0:12") {
+		t.Fatalf("↑ should step forward to the commit at +0:12: %q", r)
+	}
+}
+
+func TestEventsBeforeTheFirstCallHaveNegativeElapsedTime(t *testing.T) {
+	// beta's first call is 10:00:05, so a command at 10:00:01 is -0:04.
 	snap := fixedSnapshot()
 	beta := snap.Projects["beta"]
-	beta.Events = nil
-	for i := range 30 {
-		beta.Events = append(beta.Events, collect.Event{
-			TS: time.Date(2026, 1, 1, 9, i, 0, 0, time.UTC).Format(time.RFC3339), Kind: "directive", Actor: "你", Text: fmt.Sprintf("step %02d", i),
-		})
-	}
+	beta.Events = append([]collect.Event{{TS: "2026-01-01T10:00:01.000Z", Kind: "command", Actor: "你", Text: "/start"}}, beta.Events...)
 	snap.Projects["beta"] = beta
-	m := showing(snap, refreshedAt)
-	if s := screen(m); strings.Contains(s, "step 00") {
-		t.Fatalf("the oldest event should start out of view:\n%s", s)
-	}
-	for range 200 {
-		m = send(m, key("down"))
-	}
 
-	if s := screen(m); !strings.Contains(s, "step 00") || !strings.Contains(s, "step 01") {
-		t.Fatalf("scrolling down should stop with the oldest event in view:\n%s", s)
-	}
-	if s := screen(send(m, key("up"))); !strings.Contains(s, "step 01") {
-		t.Fatalf("one step up from the end should move one line, not jump back:\n%s", s)
+	if s := screen(showing(snap, refreshedAt)); !strings.Contains(s, "-0:04 指令") {
+		t.Fatalf("the command before beta's first call should read -0:04:\n%s", s)
 	}
 }
 
-func TestHidingKindsWhileScrolledKeepsTheOldestEventInView(t *testing.T) {
-	snap := fixedSnapshot()
-	beta := snap.Projects["beta"]
-	for i := range 30 {
-		beta.Events = append(beta.Events, collect.Event{
-			TS: time.Date(2026, 1, 1, 9, i, 0, 0, time.UTC).Format(time.RFC3339), Kind: "directive", Actor: "你", Text: fmt.Sprintf("step %02d", i),
-		})
-	}
-	snap.Projects["beta"] = beta
-	m := showing(snap, refreshedAt)
-	for range 200 {
-		m = send(m, key("down"))
-	}
-
-	// Hiding directives leaves alpha's three events, which fit without scrolling.
-	s := screen(send(m, key("2")))
-
-	for _, want := range []string{"8fac28f feat: add reader", "I chose Go instead of C++"} {
-		if !strings.Contains(s, want) {
-			t.Fatalf("after hiding directives every remaining event should be in view, %q missing:\n%s", want, s)
-		}
-	}
-}
-
-func TestNumberKeyTogglesEventKind(t *testing.T) {
-	s := screen(send(ready(), key("7")))
+func TestNumberKeyTogglesEventKindWithoutMovingTheTimePoint(t *testing.T) {
+	m := send(ready(), key("down")) // +0:01
+	s := screen(send(m, key("7")))
 
 	if strings.Contains(s, "I chose Go instead of C++") || !strings.Contains(s, "7○判斷") {
 		t.Fatalf("7 should hide judgements and show its chip as off:\n%s", s)
 	}
-	if !strings.Contains(s, "explore the repo") {
-		t.Fatalf("other kinds should stay:\n%s", s)
+	if !strings.Contains(s, "explore the repo") || !strings.Contains(lineWith(t, s, "2 走勢"), "+0:01") {
+		t.Fatalf("other kinds and the time point +0:01 should stay:\n%s", s)
 	}
-	if s := screen(send(ready(), key("7"), key("7"))); !strings.Contains(s, "I chose Go instead of C++") || !strings.Contains(s, "7●判斷") {
-		t.Fatalf("7 again should bring judgements back:\n%s", s)
+	s = screen(send(m, key("7"), key("7")))
+	if !strings.Contains(s, "I chose Go instead of C++") || !strings.Contains(s, "7●判斷") || !strings.Contains(lineWith(t, s, "2 走勢"), "+0:01") {
+		t.Fatalf("7 again should bring judgements back at +0:01:\n%s", s)
+	}
+
+	// Hiding the commit, the newest event, still leaves the time point at +0:12.
+	if r := lineWith(t, screen(send(ready(), key("8"))), "2 走勢"); !strings.Contains(r, "+0:12") {
+		t.Fatalf("hiding a kind should not move the time point: %q", r)
+	}
+}
+
+func TestNegativeDifferenceWhileTheBaselineWasAhead(t *testing.T) {
+	// Weighted: alpha 50 at +0:00 and 5000 at +0:10 (5050 in all); beta 500 at +0:00.
+	// beta is the Baseline, yet at +0:00 alpha trails it by 450.
+	snap := fixedSnapshot()
+	snap.Projects["alpha"] = collect.ProjectData{Rows: []collect.Row{
+		row("2026-01-01T10:00:00.000Z", collect.Usage{Output: 10}),
+		row("2026-01-01T10:00:10.000Z", collect.Usage{Output: 1000}),
+	}}
+	snap.Projects["beta"] = collect.ProjectData{Rows: []collect.Row{row("2026-01-01T10:00:02.000Z", collect.Usage{Output: 100})}}
+	m := showing(snap, refreshedAt)
+
+	if r := lineWith(t, screen(m), "2 走勢"); !strings.Contains(r, "+0:10") || !strings.Contains(r, "alpha +4.5k") {
+		t.Fatalf("at +0:10 alpha should lead by 5050 − 500 = +4.5k: %q", r)
+	}
+	if r := lineWith(t, screen(send(m, key("left"))), "2 走勢"); !strings.Contains(r, "+0:00") || !strings.Contains(r, "alpha -450") {
+		t.Fatalf("at +0:00 alpha should read 50 − 500 = -450: %q", r)
+	}
+}
+
+func TestSingleProjectHasNoDifferencesOnTheChartBorder(t *testing.T) {
+	snap := fixedSnapshot()
+	snap.Order = []string{"alpha"}
+
+	if r := lineWith(t, screen(showing(snap, refreshedAt)), "2 走勢"); !strings.Contains(r, "alpha 5.0k") || strings.Contains(r, "alpha +") || strings.Contains(r, "基準") {
+		t.Fatalf("a single Project should read its own total 5.0k, not a difference: %q", r)
+	}
+}
+
+func TestProjectWithoutCallsIsNotTheBaseline(t *testing.T) {
+	snap := fixedSnapshot()
+	snap.Order = []string{"alpha", "beta", "gamma"}
+	snap.Projects["gamma"] = collect.ProjectData{Events: []collect.Event{{TS: "2026-01-01T09:59:00.000Z", Kind: "command", Actor: "你", Text: "/init"}}}
+	s := screen(showing(snap, refreshedAt))
+
+	if r := lineWith(t, s, "beta"); !strings.Contains(r, "基準") {
+		t.Fatalf("beta, the lowest total with calls, should be the Baseline: %q", r)
+	}
+	if r := lineWith(t, s, "alpha"); !strings.Contains(r, "×3.0 +3.3k") {
+		t.Fatalf("alpha should still show a ratio against beta: %q", r)
+	}
+	if r := lineWith(t, s, "gamma"); strings.Contains(r, "基準") || strings.Contains(r, "×") {
+		t.Fatalf("gamma has no calls and no Gap: %q", r)
+	}
+	if r := lineWith(t, s, "2 走勢"); !strings.Contains(r, "alpha +3.3k") || !strings.Contains(r, "beta 基準") {
+		t.Fatalf("the chart should still compare alpha with beta: %q", r)
+	}
+	if strings.Contains(s, "/init") || !strings.Contains(topEntries(t, s), "還沒有 transcript 資料") {
+		t.Fatalf("gamma's column should say it has no transcript data yet:\n%s", s)
+	}
+}
+
+func TestTimePointFollowsNewDataUntilMovedBack(t *testing.T) {
+	// A new alpha call at 10:00:30 is +0:27, the new newest stop.
+	later := fixedSnapshot()
+	alpha := later.Projects["alpha"]
+	alpha.Rows = append(alpha.Rows, row("2026-01-01T10:00:30.000Z", collect.Usage{Output: 1}))
+	later.Projects["alpha"] = alpha
+	fresh := snapshotMsg{snap: later, at: refreshedAt}
+
+	if r := lineWith(t, screen(send(ready(), fresh)), "2 走勢"); !strings.Contains(r, "+0:27") {
+		t.Fatalf("a time point at the newest stop should follow new data to +0:27: %q", r)
+	}
+	if r := lineWith(t, screen(send(ready(), key("left"), fresh)), "2 走勢"); !strings.Contains(r, "+0:05") {
+		t.Fatalf("a time point moved back should stay at +0:05: %q", r)
+	}
+	if r := lineWith(t, screen(send(ready(), key("left"), key("up"), fresh)), "2 走勢"); !strings.Contains(r, "+0:27") {
+		t.Fatalf("moving back to the newest stop should resume following: %q", r)
 	}
 }
 
@@ -335,16 +427,23 @@ func TestLayoutFitsTheSmallestTerminal(t *testing.T) {
 		if len(lines) > 30 {
 			t.Fatalf("view is %d lines, taller than the 30-line terminal:\n%s", len(lines), s)
 		}
-		for _, want := range []string{"1 差距", "2 累計", "3 來源", "4 時間線", "8●commit", "不是帳單", "更新於 10:00:20"} {
+		for _, want := range []string{"1 差距", "2 走勢", "3 來源", "不是帳單", "更新於 10:00:20", "q 離開"} {
 			if !strings.Contains(s, want) {
 				t.Fatalf("%q should be visible at 100×30:\n%s", want, s)
 			}
 		}
-		if r := lineWith(t, s, "2 累計"); !strings.Contains(r, "beta") || !strings.Contains(r, "gamma") {
-			t.Fatalf("a long name should not push the other Projects off the cursor readout: %q", r)
+		// Names may be cut short, but every Project keeps its part of the readout.
+		if r := lineWith(t, s, "2 走勢"); !regexp.MustCompile(`  ve\S* \+[0-9.]+k  be\S* 基準  ga\S* \+0 `).MatchString(r) {
+			t.Fatalf("a long name should not push the other Projects off the chart readout: %q", r)
 		}
-		if r := lineWith(t, s, "10:00:15"); !strings.Contains(r, "commit · git") {
-			t.Fatalf("a long name should not push the kind and actor off a timeline entry: %q", r)
+		if r := lineWith(t, s, "4 時間線"); !strings.HasPrefix(r, "╭") || !strings.Contains(r, "1●指令") || !strings.Contains(r, "8●commit") {
+			t.Fatalf("every kind chip should sit on the timeline's top border: %q", r)
+		}
+		if r := lineWith(t, s, "very-long", "beta", "gamma"); !strings.HasPrefix(r, "│") {
+			t.Fatalf("every Project should head a visible timeline column: %q", r)
+		}
+		if r := topEntries(t, s); !strings.Contains(r, "commit · git") || strings.Count(r, "你的指示 · 你") != 2 {
+			t.Fatalf("a long name should not push the kind and actor off a column's entry: %q", r)
 		}
 	}
 }
@@ -352,7 +451,7 @@ func TestLayoutFitsTheSmallestTerminal(t *testing.T) {
 func TestMetricIsNamedOnEveryPanel(t *testing.T) {
 	s := screen(send(ready(), key("m")))
 
-	for _, title := range []string{"1 差距 · 讀取快取", "2 累計 · 讀取快取", "3 來源 · 讀取快取"} {
+	for _, title := range []string{"1 差距 · 讀取快取", "2 走勢 · 讀取快取", "3 來源 · 讀取快取"} {
 		if !strings.Contains(s, title) {
 			t.Fatalf("border should read %q after m:\n%s", title, s)
 		}
