@@ -8,7 +8,9 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	"github.com/osyuu/session-dashboard/internal/collect"
 )
@@ -233,6 +235,22 @@ func TestChartBorderReadsTheGapAtTheTimePoint(t *testing.T) {
 	r = lineWith(t, screen(send(m, key("left"), key("left"), key("m"))), "2 走勢")
 	if !strings.Contains(r, "讀取快取") || !strings.Contains(r, "alpha +3.0k") {
 		t.Fatalf("the readout should follow the Metric: %q", r)
+	}
+}
+
+func TestZeroLineIsDrawnInTheBaselineColour(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+
+	// beta is the Baseline and holds the second colour slot, 208. The zero line is
+	// the only braille in the chart that is not one of alpha's (slot 39).
+	v := ready().View()
+	if !strings.Contains(v, "\x1b[38;5;208m⣀") {
+		t.Fatalf("the zero line should be drawn in beta's colour 208:\n%q", v)
+	}
+	if strings.Contains(v, "\x1b[38;5;240m⣀") {
+		t.Fatalf("the zero line should no longer be grey:\n%q", v)
 	}
 }
 

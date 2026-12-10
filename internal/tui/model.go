@@ -233,10 +233,14 @@ func (m Model) chart(w, h int) string {
 		tslc.WithYLabelFormatter(func(_ int, v float64) string { return human(v) }),
 	)
 	// Data sets draw in name order, so the zero line sorts first and the Projects draw over it.
+	// It is the Baseline's own line, so it takes the Baseline's colour.
 	const zero = "\x00zero"
 	c.PushDataSet(zero, tslc.TimePoint{Time: epoch.Add(lo), Value: 0})
 	c.PushDataSet(zero, tslc.TimePoint{Time: epoch.Add(hi), Value: 0})
 	c.SetDataSetStyle(zero, edge)
+	if base >= 0 {
+		c.SetDataSetStyle(zero, m.color(base))
+	}
 	for i, name := range m.snap.Order {
 		for _, p := range series[name] {
 			c.PushDataSet(name, p)
