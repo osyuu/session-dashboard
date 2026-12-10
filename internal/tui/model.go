@@ -1,6 +1,6 @@
-// Package tui is the terminal dashboard: stat cards, a cumulative usage chart
-// with a cursor, and a lower pane switching between the per-Source breakdown
-// and the decision timeline.
+// Package tui is the terminal dashboard: four always-visible panels in the style
+// of btop. The Gap panel leads, then the cumulative usage chart with a cursor,
+// then the per-Source breakdown beside one merged decision timeline.
 package tui
 
 import (
@@ -13,6 +13,7 @@ import (
 	tslc "github.com/NimbleMarkets/ntcharts/linechart/timeserieslinechart"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/osyuu/session-dashboard/internal/collect"
 )
@@ -34,14 +35,15 @@ var kinds = []item{
 	{"delegate", "派工"}, {"skill", "skill"}, {"judgement", "判斷"}, {"commit", "commit"},
 }
 
-// One colour per Project, shared by its card, chart line, readout and columns.
+// One colour per Project, shared by its bar, sparkline, chart line, Sources group
+// and timeline name; everything else is grey.
 // Three slots because the dashboard compares at most three Projects.
 var slots = []lipgloss.Color{"39", "208", "170"}
 
 var (
 	bold   = lipgloss.NewStyle().Bold(true)
 	muted  = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	box    = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("240")).Padding(0, 1)
+	edge   = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	cursor = lipgloss.NewStyle().Background(lipgloss.Color("238"))
 )
 
@@ -64,13 +66,14 @@ type Model struct {
 	metric        int
 	cursor        int
 	follow        bool // cursor tracks the newest moment as data arrives
-	timeline      bool
 	hidden        map[string]bool
 	scroll        int
+
+	now func() time.Time // wall clock for the Burn rate and sparklines
 }
 
 func New(collect func() collect.Snapshot) Model {
-	return Model{collect: collect, follow: true, hidden: map[string]bool{}}
+	return Model{collect: collect, follow: true, hidden: map[string]bool{}, now: time.Now}
 }
 
 func (m Model) Init() tea.Cmd { return m.fetch() }
@@ -81,6 +84,13 @@ func (m Model) fetch() tea.Cmd {
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	// Filters, new snapshots and resizes all change how far the timeline can scroll.
+	next.scroll = min(next.scroll, next.maxScroll())
+	return next, cmd
+}
+
+func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
@@ -99,7 +109,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) key(k tea.KeyMsg) (Model, tea.Cmd) {
 	switch s := k.String(); s {
 	case "q", "ctrl+c":
 		return m, tea.Quit
@@ -115,9 +125,6 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor++
 		}
 		m.follow = m.cursor == len(m.moments)-1
-	case "tab":
-		m.timeline = !m.timeline
-		m.scroll = 0
 	case "up", "k":
 		if m.scroll > 0 {
 			m.scroll--
@@ -148,69 +155,38 @@ func (m Model) View() string {
 	if m.snap == nil {
 		return "載入中…"
 	}
-	fixed := 14
-	chartH := max(8, (m.height-fixed)*2/5)
-	lowerH := m.height - fixed - chartH
+	l := m.layout()
+	sw := m.sourcesWidth()
 	return lipgloss.JoinVertical(lipgloss.Left,
 		m.header(),
-		m.cards(),
-		bold.Render("累計 token 用量："+metrics[m.metric].label)+muted.Render("   m 切換指標 · ←/→ 移動游標"),
-		m.chart(chartH),
-		m.readout(),
-		muted.Render("加權 = 輸入×1 + 寫入快取×1.25 + 讀取快取×0.1 + 輸出×5（依 Opus 價格比例估算，不是帳單）"),
-		m.tabs(),
-		m.lower(lowerH),
+		m.gapPanel(),
+		m.chartPanel(l.chart),
+		lipgloss.JoinHorizontal(lipgloss.Top, m.sourcesPanel(sw, l.bottom), m.timelinePanel(m.width-sw, l.bottom)),
 	)
 }
 
 func (m Model) header() string {
-	return bold.Render("Session dashboard") + muted.Render(fmt.Sprintf("   base %s · 更新於 %s · 每 5 秒更新 · q 離開",
-		m.snap.Base, m.at.Local().Format("15:04:05")))
+	return ansi.Truncate(bold.Render("Session dashboard")+muted.Render(fmt.Sprintf(
+		"   base %s · 更新於 %s · 每 5 秒更新 · m 切換指標 · ←/→ 游標 · q 離開",
+		m.snap.Base, m.at.Local().Format("15:04:05"))), m.width, "…")
 }
-
-func (m Model) colWidth() int { return m.width / max(1, len(m.snap.Order)) }
 
 func (m Model) color(i int) lipgloss.Style {
 	return lipgloss.NewStyle().Foreground(slots[i%len(slots)])
 }
 
-func (m Model) cards() string {
-	var cols []string
-	w := m.colWidth() - 4 // border and padding
-	for i, name := range m.snap.Order {
-		p := m.snap.Projects[name]
-		var t collect.Usage
-		for _, r := range p.Rows {
-			t.Input += r.Input
-			t.CacheWrite += r.CacheWrite
-			t.CacheRead += r.CacheRead
-			t.Output += r.Output
-		}
-		title := name
-		if len(p.Tags) > 0 {
-			title += " " + strings.Join(p.Tags, " ")
-		}
-		if len(p.Rows) == 0 {
-			title += " · 還沒有 transcript 資料"
-		}
-		title = m.color(i).Bold(true).Render(pad(title, w, false))
-		lines := []string{title,
-			spread("加權（輸入等價）", human(t.Weighted()), w),
-			spread("讀取快取", human(float64(t.CacheRead)), w),
-			spread("寫入快取", human(float64(t.CacheWrite)), w),
-			spread("輸出", human(float64(t.Output)), w),
-			spread("輸入", human(float64(t.Input)), w),
-			spread("API 呼叫", fmt.Sprint(len(p.Rows)), w),
-		}
-		cols = append(cols, box.Width(w+2).Render(strings.Join(lines, "\n")))
+func (m Model) chartPanel(h int) string {
+	title := "2 累計 · " + metrics[m.metric].label
+	if len(m.moments) == 0 {
+		return panel(m.width, h, title, "", disclaimer, []string{muted.Render("還沒有 token 用量")})
 	}
-	return lipgloss.JoinHorizontal(lipgloss.Top, cols...)
+	return panel(m.width, h, title, m.readout(), disclaimer, strings.Split(m.chart(m.width-4, h-2), "\n"))
 }
 
-func (m Model) chart(h int) string {
-	if len(m.moments) == 0 {
-		return lipgloss.NewStyle().Height(h).Render(muted.Render("還沒有 token 用量"))
-	}
+// disclaimer keeps the Weighted total from being read as a bill.
+const disclaimer = "加權 = 輸入×1 + 寫入快取×1.25 + 讀取快取×0.1 + 輸出×5 · 依 Opus 價格比例估算，不是帳單"
+
+func (m Model) chart(w, h int) string {
 	lo, hi := m.moments[0], m.moments[len(m.moments)-1]
 	if !hi.After(lo) {
 		hi = lo.Add(time.Second)
@@ -227,7 +203,7 @@ func (m Model) chart(h int) string {
 		}
 		series[name] = pts
 	}
-	c := tslc.New(m.width, h,
+	c := tslc.New(w, h,
 		tslc.WithTimeRange(lo, hi),
 		tslc.WithYRange(0, top),
 		tslc.WithXLabelFormatter(func(_ int, v float64) string { return time.Unix(int64(v), 0).Local().Format("15:04") }),
@@ -249,7 +225,7 @@ func (m Model) readout() string {
 		return ""
 	}
 	at := m.moments[m.cursor]
-	parts := []string{"游標 " + at.Local().Format("15:04:05")}
+	parts := []string{muted.Render("游標 " + at.Local().Format("15:04:05"))}
 	for i, name := range m.snap.Order {
 		v := 0.0
 		for _, p := range cumulative(m.snap.Projects[name].Rows, metrics[m.metric].key) {
@@ -258,19 +234,45 @@ func (m Model) readout() string {
 			}
 			v = p.Value
 		}
-		parts = append(parts, m.color(i).Render(name+" "+human(v)))
+		parts = append(parts, m.color(i).Render(short(name)+" "+human(v)))
 	}
-	return strings.Join(parts, "   ")
+	return strings.Join(parts, "  ")
 }
 
-func (m Model) tabs() string {
-	label := func(on bool, s string) string {
-		if on {
-			return bold.Render("▸ " + s)
+// layout is the height of each panel row; every panel fills the width it is given.
+type layout struct{ gap, chart, bottom int }
+
+func (m Model) layout() layout {
+	gap := len(m.snap.Order) + 2
+	rest := m.height - 1 - gap // the header line
+	return layout{gap: gap, chart: rest / 2, bottom: rest - rest/2}
+}
+
+// sourcesWidth is the Sources panel's share of the bottom row; the timeline takes the rest.
+func (m Model) sourcesWidth() int { return m.width * 2 / 5 }
+
+func (m Model) sourcesPanel(w, h int) string {
+	metric := metrics[m.metric].key
+	inner := w - 4
+	const numW = 7
+	nameW := min(14, inner/3)
+	barW := max(1, inner-nameW-numW-2)
+	var body []string
+	for i, name := range m.snap.Order {
+		p := m.snap.Projects[name]
+		sum := total(p, metric)
+		body = append(body, m.color(i).Bold(true).Render(short(name))+muted.Render(" "+human(sum)))
+		sources := append([]collect.SourceTotal(nil), p.Sources...)
+		sort.SliceStable(sources, func(a, b int) bool {
+			return value(sources[a].Usage, metric) > value(sources[b].Usage, metric)
+		})
+		for _, s := range sources {
+			v := value(s.Usage, metric)
+			body = append(body, muted.Render(pad(s.Source, nameW, false))+" "+
+				m.color(i).Render(pad(blocks(v, sum, barW), barW, false))+" "+pad(human(v), numW, true))
 		}
-		return muted.Render("  " + s)
 	}
-	return label(!m.timeline, "依來源拆分") + "  " + label(m.timeline, "決策時間線") + muted.Render("   Tab 切換")
+	return panel(w, h, "3 來源 · "+metrics[m.metric].label, "", "", body)
 }
 
 func (m Model) chips() string {
@@ -282,83 +284,67 @@ func (m Model) chips() string {
 		}
 		chips = append(chips, fmt.Sprintf("%d%s%s", i+1, mark, k.label))
 	}
-	return muted.Render(strings.Join(chips, " ") + " · ↑/↓ 捲動")
+	return strings.Join(chips, " ")
 }
 
-// maxScroll lets the longest column scroll until its last line is the first one shown.
+// timelineSize is the timeline panel's text width and the rows its chips leave for entries.
+func (m Model) timelineSize() (w, chipRows, entryRows int) {
+	w = m.width - m.sourcesWidth() - 4
+	chipRows = lipgloss.Height(lipgloss.NewStyle().Width(w).Render(m.chips()))
+	return w, chipRows, max(0, m.layout().bottom-2-chipRows)
+}
+
+// maxScroll stops the timeline once its oldest line reaches the bottom of the panel.
 func (m Model) maxScroll() int {
 	if m.snap == nil {
 		return 0
 	}
-	most := 0
-	for _, name := range m.snap.Order {
-		most = max(most, len(m.timelineLines(name, m.colWidth()-2))-1)
-	}
-	return most
+	w, _, rows := m.timelineSize()
+	return max(0, len(m.timelineLines(w))-rows)
 }
 
-func (m Model) lower(h int) string {
-	w := m.colWidth()
-	var head []string
-	if m.timeline {
-		head = []string{m.chips()}
-		h--
+func (m Model) timelinePanel(w, h int) string {
+	inner, _, rows := m.timelineSize()
+	body := strings.Split(muted.Width(inner).Render(m.chips()), "\n")
+	lines := m.timelineLines(inner)
+	lines = lines[min(m.scroll, len(lines)):]
+	body = append(body, lines[:min(rows, len(lines))]...)
+	return panel(w, h, "4 時間線", "", muted.Render("↑/↓ 捲動 · 1–8 篩選"), body)
+}
+
+// timelineLines merges every Project's shown events, newest first, wrapped to w.
+func (m Model) timelineLines(w int) []string {
+	type entry struct {
+		at      time.Time
+		project int
+		e       collect.Event
 	}
-	var cols []string
+	var entries []entry
 	for i, name := range m.snap.Order {
-		var lines []string
-		if m.timeline {
-			lines = m.timelineLines(name, w-2)
-			if m.scroll < len(lines) {
-				lines = lines[m.scroll:]
-			} else {
-				lines = nil
+		for _, e := range m.snap.Projects[name].Events {
+			if m.hidden[e.Kind] {
+				continue
 			}
-		} else {
-			lines = sourceLines(m.snap.Projects[name].Sources, w-2)
+			at, _ := time.Parse(time.RFC3339Nano, e.TS) // unparseable times sort as oldest
+			entries = append(entries, entry{at, i, e})
 		}
-		lines = append([]string{m.color(i).Bold(true).Render(pad(name, w-2, false))}, lines...)
-		if len(lines) > h {
-			lines = lines[:h]
-		}
-		cols = append(cols, lipgloss.NewStyle().Width(w).Height(h).MaxHeight(h).Render(strings.Join(lines, "\n")))
 	}
-	return lipgloss.JoinVertical(lipgloss.Left, append(head, lipgloss.JoinHorizontal(lipgloss.Top, cols...))...)
-}
+	sort.SliceStable(entries, func(a, b int) bool { return entries[a].at.After(entries[b].at) })
 
-func sourceLines(sources []collect.SourceTotal, w int) []string {
-	const num = 9
-	nameW := max(8, w-5*num)
-	row := func(cells ...string) string {
-		out := pad(cells[0], nameW, false)
-		for _, c := range cells[1:] {
-			out += pad(c, num, true)
-		}
-		return out
-	}
-	lines := []string{muted.Render(row("來源", "呼叫", "讀取快取", "寫入快取", "輸出", "加權"))}
-	for _, s := range sources {
-		lines = append(lines, row(s.Source, fmt.Sprint(s.Calls), human(float64(s.CacheRead)),
-			human(float64(s.CacheWrite)), human(float64(s.Output)), human(s.Weighted())))
-	}
-	return lines
-}
-
-func (m Model) timelineLines(name string, w int) []string {
 	var lines []string
-	wrap := lipgloss.NewStyle().Width(w)
-	for _, e := range m.snap.Projects[name].Events {
-		if m.hidden[e.Kind] {
-			continue
-		}
-		label := e.Kind
+	wrap := lipgloss.NewStyle().Width(w - 2)
+	for _, en := range entries {
+		label := en.e.Kind
 		for _, k := range kinds {
-			if k.key == e.Kind {
+			if k.key == en.e.Kind {
 				label = k.label
 			}
 		}
-		lines = append(lines, muted.Render(clock(e.TS)+" "+label+" · "+e.Actor))
-		lines = append(lines, strings.Split(wrap.Render(e.Text), "\n")...)
+		lines = append(lines, muted.Render(clock(en.e.TS)+" ")+m.color(en.project).Render(short(m.snap.Order[en.project]))+
+			muted.Render(" "+label+" · "+en.e.Actor))
+		for _, l := range strings.Split(wrap.Render(en.e.Text), "\n") {
+			lines = append(lines, "  "+l)
+		}
 	}
 	return lines
 }
@@ -427,9 +413,8 @@ func clock(ts string) string {
 	return t.Local().Format("15:04:05")
 }
 
-func spread(left, right string, w int) string {
-	return left + strings.Repeat(" ", max(1, w-lipgloss.Width(left)-lipgloss.Width(right))) + right
-}
+// short cuts a Project name where it shares a line with other text.
+func short(name string) string { return ansi.Truncate(name, 16, "…") }
 
 func pad(s string, w int, right bool) string {
 	if lipgloss.Width(s) > w {
@@ -444,4 +429,166 @@ func pad(s string, w int, right bool) string {
 		return gap + s
 	}
 	return s + gap
+}
+
+// panel draws a rounded grey box exactly w×h with title and right written into
+// its top border and bottom into its bottom border. Body lines are cut to fit,
+// so nothing a panel holds can widen or lengthen the screen.
+func panel(w, h int, title, right, bottom string, body []string) string {
+	inner := w - 4
+	border := func(l, r, left, right string) string {
+		avail := w - 4 // corners and the dash after each corner
+		if left != "" {
+			left = " " + ansi.Truncate(left, avail-2, "…") + " "
+		}
+		if right != "" {
+			right = " " + ansi.Truncate(right, max(0, avail-ansi.StringWidth(left)-2), "…") + " "
+			if ansi.StringWidth(right) <= 2 {
+				right = ""
+			}
+		}
+		fill := max(0, avail-ansi.StringWidth(left)-ansi.StringWidth(right))
+		return edge.Render(l+"─") + left + edge.Render(strings.Repeat("─", fill)) + right + edge.Render("─"+r)
+	}
+	lines := []string{border("╭", "╮", title, right)}
+	for i := range max(0, h-2) {
+		line := ""
+		if i < len(body) {
+			line = ansi.Truncate(body[i], inner, "…")
+		}
+		lines = append(lines, edge.Render("│")+" "+line+strings.Repeat(" ", max(0, inner-ansi.StringWidth(line)))+" "+edge.Render("│"))
+	}
+	lines = append(lines, border("╰", "╯", bottom, ""))
+	return strings.Join(lines, "\n")
+}
+
+// total is a Project's whole usage in the given Metric.
+func total(p collect.ProjectData, metric string) float64 {
+	t := 0.0
+	for _, r := range p.Rows {
+		t += value(r.Usage, metric)
+	}
+	return t
+}
+
+// gapLabels is each Project's Gap against the Baseline, the Project with the
+// lowest total (the earliest on a tie). With one Project there is no Baseline.
+func gapLabels(totals []float64) []string {
+	out := make([]string, len(totals))
+	if len(totals) < 2 {
+		return out
+	}
+	base := 0
+	for i, t := range totals {
+		if t < totals[base] {
+			base = i
+		}
+	}
+	for i, t := range totals {
+		switch {
+		case i == base:
+			out[i] = "基準"
+		case totals[base] == 0:
+			out[i] = "+" + human(t-totals[base])
+		default:
+			out[i] = fmt.Sprintf("×%.1f +%s", t/totals[base], human(t-totals[base]))
+		}
+	}
+	return out
+}
+
+func (m Model) gapPanel() string {
+	metric := metrics[m.metric].key
+	totals := make([]float64, len(m.snap.Order))
+	largest := 0.0
+	for i, name := range m.snap.Order {
+		totals[i] = total(m.snap.Projects[name], metric)
+		largest = math.Max(largest, totals[i])
+	}
+	gaps := gapLabels(totals)
+
+	const nameW, numW, gapW, burnW = 16, 8, 14, 10
+	barW := max(10, m.width-4-nameW-numW-gapW-sparkCells-burnW-5)
+	now := m.now()
+	var body []string
+	for i, name := range m.snap.Order {
+		p := m.snap.Projects[name]
+		label := name
+		if len(p.Tags) > 0 {
+			label += " " + strings.Join(p.Tags, " ")
+		}
+		var bar string
+		if len(p.Rows) == 0 {
+			bar = muted.Render(pad("還沒有 transcript 資料", barW, false))
+		} else {
+			bar = m.color(i).Render(pad(blocks(totals[i], largest, barW), barW, false))
+		}
+		body = append(body, m.color(i).Bold(true).Render(pad(label, nameW, false))+" "+bar+" "+
+			pad(human(totals[i]), numW, true)+" "+pad(gaps[i], gapW, false)+" "+
+			m.color(i).Render(spark(p.Rows, metric, now))+" "+pad(burn(p.Rows, metric, now), burnW, true))
+	}
+	return panel(m.width, len(body)+2, "1 差距 · "+metrics[m.metric].label, "", "", body)
+}
+
+// blocks is a bar of v ÷ top of w cells, with eighth blocks for the last partial cell.
+func blocks(v, top float64, w int) string {
+	if top <= 0 || v <= 0 {
+		return ""
+	}
+	eighths := int(math.Round(v / top * float64(w*8)))
+	return strings.Repeat("█", eighths/8) + []string{"", "▏", "▎", "▍", "▌", "▋", "▊", "▉"}[eighths%8]
+}
+
+// burnWindow is how far back the Burn rate looks.
+const burnWindow = 5 * time.Minute
+
+// burn is the usage per minute in metric over the burnWindow before now, or idle without calls.
+func burn(rows []collect.Row, metric string, now time.Time) string {
+	from := now.Add(-burnWindow)
+	sum, calls := 0.0, 0
+	for _, r := range rows {
+		t, err := time.Parse(time.RFC3339Nano, r.TS)
+		if err != nil || t.Before(from) || t.After(now) {
+			continue
+		}
+		sum += value(r.Usage, metric)
+		calls++
+	}
+	if calls == 0 {
+		return "閒置"
+	}
+	return human(sum/burnWindow.Minutes()) + "/分"
+}
+
+// sparkCells is the sparkline's length: one cell a minute, the current minute rightmost.
+const sparkCells = 15
+
+// spark draws a Project's usage per minute in metric, scaled to its own busiest minute.
+func spark(rows []collect.Row, metric string, now time.Time) string {
+	var cells [sparkCells]float64
+	current := now.Truncate(time.Minute)
+	for _, r := range rows {
+		t, err := time.Parse(time.RFC3339Nano, r.TS)
+		if err != nil || t.After(now) {
+			continue
+		}
+		back := int(current.Sub(t.Truncate(time.Minute)) / time.Minute)
+		if back < sparkCells {
+			cells[sparkCells-1-back] += value(r.Usage, metric)
+		}
+	}
+	top := 0.0
+	for _, v := range cells {
+		top = math.Max(top, v)
+	}
+	levels := []rune("▁▂▃▄▅▆▇█")
+	var b strings.Builder
+	for _, v := range cells {
+		if v <= 0 {
+			b.WriteRune(' ')
+			continue
+		}
+		b.WriteRune(levels[min(len(levels)-1, int(math.Ceil(v/top*float64(len(levels))))-1)])
+	}
+	return b.String()
 }
