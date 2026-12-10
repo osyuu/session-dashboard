@@ -61,8 +61,9 @@ type tickMsg struct{}
 type Model struct {
 	collect func() collect.Snapshot
 
-	snap *collect.Snapshot
-	at   time.Time
+	snap  *collect.Snapshot
+	names []string // display names, in Project order
+	at    time.Time
 
 	width, height int
 	metric        int
@@ -93,6 +94,7 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 		m.point = m.clamp(m.point)
 	case snapshotMsg:
 		m.snap, m.at = &msg.snap, msg.at
+		m.names = displayNames(msg.snap.Order)
 		if m.follow {
 			m.point = m.newest()
 		}
@@ -352,7 +354,7 @@ func sourceRows(sources []collect.SourceTotal, metric string) []sourceRow {
 	var main, subs []sourceRow
 	for _, s := range sources {
 		r := sourceRow{s.Source, value(s.Usage, metric)}
-		if s.Source == "main" {
+		if s.Source == collect.MainSource {
 			main = append(main, r)
 		} else {
 			subs = append(subs, r)
@@ -752,7 +754,7 @@ func displayNames(names []string) []string {
 }
 
 // name is the i-th Project's display name.
-func (m Model) name(i int) string { return displayNames(m.snap.Order)[i] }
+func (m Model) name(i int) string { return m.names[i] }
 
 // short cuts a Project name where it shares a line with other text.
 func short(name string) string { return ansi.Truncate(name, 16, "…") }

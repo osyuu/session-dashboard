@@ -99,6 +99,9 @@ func Locate(dir, claudeRoot string) (Project, error) {
 	}, nil
 }
 
+// MainSource is the Source of the main agent's calls; subagents are "sub: <label>".
+const MainSource = "main"
+
 // Collector builds Snapshots, reading each transcript incrementally across calls.
 type Collector struct {
 	projects []Project
@@ -124,7 +127,7 @@ func (c *Collector) Collect() Snapshot {
 		for _, mp := range mains {
 			t := c.file(mp, true)
 			live[mp] = true
-			rows = append(rows, t.rowsAs("main")...)
+			rows = append(rows, t.rowsAs(MainSource)...)
 			events = append(events, t.eventsAs("主 agent", nil)...)
 			subs := transcripts(filepath.Join(strings.TrimSuffix(mp, ".jsonl"), "subagents"))
 			sortByTime(subs, changeTime)
