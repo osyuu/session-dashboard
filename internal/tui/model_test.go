@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -514,5 +515,75 @@ func TestProjectWithoutUsageSaysSo(t *testing.T) {
 
 	if r := lineWith(t, screen(showing(snap, refreshedAt)), "beta"); !strings.Contains(r, "還沒有 transcript 資料") || !strings.Contains(r, "閒置") {
 		t.Fatalf("a Project with no usage should say so in its Gap row: %q", r)
+	}
+}
+
+// withJudgement replaces alpha's judgement text, then steps back to +0:00 so it heads alpha's column.
+func withJudgement(text string) tea.Model {
+	snap := fixedSnapshot()
+	alpha := snap.Projects["alpha"]
+	alpha.Events = append([]collect.Event{}, alpha.Events...)
+	alpha.Events[0].Text = text
+	snap.Projects["alpha"] = alpha
+	return send(showing(snap, refreshedAt), key("down"), key("down"))
+}
+
+func TestTableEventShowsOneRowPerLineWithoutItsSeparator(t *testing.T) {
+	s := screen(withJudgement("I chose a table:\n| Bug | Caught? |\n| :--- | ---: |\n| Quickening | yes |"))
+
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		if strings.Contains(l, "| Bug | Caught? |") {
+			if i+1 >= len(lines) || !strings.Contains(lines[i+1], "  | Quickening | yes |") {
+				t.Fatalf("the row after the header should be the next table row:\n%s", s)
+			}
+			if !strings.Contains(lines[i-1], "  I chose a table:") {
+				t.Fatalf("the line before the table should be its own line:\n%s", s)
+			}
+			if strings.Contains(s, "---") {
+				t.Fatalf("the separator row should not show:\n%s", s)
+			}
+			return
+		}
+	}
+	t.Fatalf("the table's header row should show on its own line:\n%s", s)
+}
+
+func TestLongEventShowsSixLinesEndingInAnEllipsis(t *testing.T) {
+	s := screen(withJudgement("row 01\nrow 02\nrow 03\nrow 04\nrow 05\nrow 06\nrow 07\nrow 08\nrow 09\nrow 10"))
+
+	if !strings.Contains(s, "  row 05 ") || !strings.Contains(s, "  row 06… ") {
+		t.Fatalf("the sixth line should end in …:\n%s", s)
+	}
+	if strings.Contains(s, "row 07") {
+		t.Fatalf("lines past the sixth should not show:\n%s", s)
+	}
+}
+
+func TestSingleLineEventStillWrapsToTheColumn(t *testing.T) {
+	s := screen(withJudgement("I chose Go instead of C++ because the binary ships as one file"))
+
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		if strings.Contains(l, "  I chose Go") {
+			if strings.Contains(l, "…") || i+1 >= len(lines) || !strings.Contains(lines[i+1], "one file") {
+				t.Fatalf("a single-line event should wrap onto the next line, uncut:\n%s", s)
+			}
+			return
+		}
+	}
+	t.Fatalf("the event text should show:\n%s", s)
+}
+
+func TestLongSingleLineEventWrapsInFull(t *testing.T) {
+	var words []string
+	for i := 1; i <= 70; i++ {
+		words = append(words, fmt.Sprintf("w%02d", i))
+	}
+	s := screen(withJudgement(strings.Join(words, " ")))
+
+	// 70 words of 3 characters wrap to seven lines of the 44-wide column.
+	if !strings.Contains(s, "w70") || strings.Contains(lineWith(t, s, "w70"), "…") {
+		t.Fatalf("a single-line event should wrap in full, uncut:\n%s", s)
 	}
 }

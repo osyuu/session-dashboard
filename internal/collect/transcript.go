@@ -313,9 +313,16 @@ func answerText(body any) string {
 	return pyStr(body)
 }
 
-// short collapses whitespace runs and cuts to n characters, ending with "…" when cut.
+// short keeps line breaks, collapses whitespace runs within each line, drops
+// empty lines, and cuts to n characters, ending with "…" when cut.
 func short(text string, n int) string {
-	text = strings.Join(strings.FieldsFunc(text, isPySpace), " ")
+	var lines []string
+	for _, l := range strings.Split(text, "\n") {
+		if l = strings.Join(strings.FieldsFunc(l, isPySpace), " "); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	text = strings.Join(lines, "\n")
 	r := []rune(text)
 	if len(r) <= n {
 		return text

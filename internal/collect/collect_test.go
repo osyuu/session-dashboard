@@ -266,3 +266,44 @@ func TestCollectIgnoresHiddenTranscripts(t *testing.T) {
 		t.Fatalf("a dot-file transcript must not count, got %d rows", n)
 	}
 }
+
+func eventsAt(t *testing.T, w world, kind, tsPrefix string) []string {
+	t.Helper()
+	var got []string
+	for _, e := range New(w.projects, "main").Collect().Projects["beta"].Events {
+		if e.Kind == kind && strings.HasPrefix(e.TS, tsPrefix) {
+			got = append(got, e.Text)
+		}
+	}
+	return got
+}
+
+func TestJudgementKeepsMarkdownLineBreaks(t *testing.T) {
+	w := buildWorld(t)
+	text := `I chose  to keep the table:\n| Bug I put in  | Caught? |\n| --- | --- |\n|  Quickening   records | yes |  \n- first\t item\n  - second`
+	line := `{"type":"assistant","timestamp":"2026-01-02T09:30:00.000Z","message":{"id":"u1","content":[{"type":"text","text":"` + text + `"}]}}` + "\n"
+	appendTo(t, w.transcript(t, "beta", "s2.jsonl"), line)
+
+	got := eventsAt(t, w, "judgement", "2026-01-02T09:30")
+
+	want := "I chose to keep the table:\n| Bug I put in | Caught? |\n| --- | --- |\n| Quickening records | yes |\n- first item\n- second"
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("want one judgement keeping its lines, got %q", got)
+	}
+}
+
+func TestLongMultiLineDirectiveIsCutAtItsLimit(t *testing.T) {
+	w := buildWorld(t)
+	// 50 lines of "abcde  fg", each 8 characters once collapsed plus its line break.
+	text := strings.TrimSuffix(strings.Repeat(`abcde  fg\n`, 50), `\n`)
+	line := `{"type":"user","timestamp":"2026-01-02T09:31:00.000Z","message":{"content":"` + text + `"}}` + "\n"
+	appendTo(t, w.transcript(t, "beta", "s2.jsonl"), line)
+
+	got := eventsAt(t, w, "directive", "2026-01-02T09:31")
+
+	// 400 characters: 44 whole lines of 9 (396), then "abc" and "…".
+	want := strings.Repeat("abcde fg\n", 44) + "abc…"
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("want the directive cut at 400 characters, got %q", got)
+	}
+}

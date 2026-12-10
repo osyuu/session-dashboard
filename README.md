@@ -67,4 +67,4 @@ terminal 至少要 100×30，不到這個大小時只會顯示請你放大視窗
 go test ./...
 ```
 
-`internal/collect/testdata/golden.json` 是原本 Python 版對同一組 fixture 的輸出，用來確認行為一致；重新產生的方法寫在 `internal/collect/testdata/gen_golden.py`。設計決定見 `docs/adr/`，用語見 `GLOSSARY.md`。
+`internal/collect/testdata/golden.json` 原本是 Python 版對同一組 fixture 的輸出，用來確認行為一致；產生方法寫在 `internal/collect/testdata/gen_golden.py`。之後事件文字改成保留換行，含換行的幾筆事件是手動改過的，所以這份檔案已經不等於 Python 版的輸出，重新產生會蓋掉這些修改。設計決定見 `docs/adr/`，用語見 `GLOSSARY.md`。

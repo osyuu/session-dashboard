@@ -7,6 +7,7 @@ package tui
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -384,7 +385,6 @@ func (m Model) column(i, w int) []string {
 		return []string{muted.Render("還沒有 transcript 資料")}
 	}
 	var lines []string
-	wrap := lipgloss.NewStyle().Width(max(1, w-2))
 	for _, p := range m.events(i, true) {
 		if p.at > m.point {
 			continue
@@ -396,11 +396,38 @@ func (m Model) column(i, w int) []string {
 			}
 		}
 		lines = append(lines, muted.Render(elapsed(p.at)+" "+label+" · "+p.e.Actor))
-		for _, l := range strings.Split(wrap.Render(p.e.Text), "\n") {
+		for _, l := range entryLines(p.e.Text, max(1, w-2)) {
 			lines = append(lines, "  "+l)
 		}
 	}
 	return lines
+}
+
+// tableSeparator is a Markdown table's `| --- | :---: |` row.
+var tableSeparator = regexp.MustCompile(`^[|:\- ]*-[|:\- ]*$`)
+
+// maxEntryLines keeps one long event from pushing the others out of its column.
+const maxEntryLines = 6
+
+// entryLines wraps each line of an event's text to width w on its own, leaving
+// out table separator rows. A multi-line event keeps at most maxEntryLines, the
+// last ending in "…" when cut; a single-line event wraps in full.
+func entryLines(text string, w int) []string {
+	wrap := lipgloss.NewStyle().Width(w)
+	lines := strings.Split(text, "\n")
+	var out []string
+	for _, line := range lines {
+		if tableSeparator.MatchString(line) {
+			continue
+		}
+		out = append(out, strings.Split(wrap.Render(line), "\n")...)
+	}
+	if len(lines) > 1 && len(out) > maxEntryLines {
+		out = out[:maxEntryLines]
+		last := strings.TrimRight(out[maxEntryLines-1], " ")
+		out[maxEntryLines-1] = ansi.Truncate(last, w-1, "") + "…"
+	}
+	return out
 }
 
 // call is one API call placed on its Project's Elapsed time.

@@ -10,7 +10,7 @@
     {
      "actor": "你",
      "kind": "command",
-     "text": "/tdd build the reader",
+     "text": "/tdd build the\nreader",
      "ts": "2026-01-01T10:00:00.000Z"
     },
     {
@@ -64,13 +64,13 @@
     {
      "actor": "主 agent",
      "kind": "judgement",
-     "text": "Rather than a watcher, we poll. This is a trade-off.",
+     "text": "Rather than a watcher, we poll.\nThis is a trade-off.",
      "ts": "2026-01-01T10:00:08.000Z"
     },
     {
      "actor": "你",
      "kind": "directive",
-     "text": "改成用 scratch 第二段",
+     "text": "改成用 scratch\n第二段",
      "ts": "2026-01-01T10:00:10.000Z"
     },
     {
