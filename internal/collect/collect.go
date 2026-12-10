@@ -56,12 +56,18 @@ type Event struct {
 	Text  string `json:"text"`
 }
 
+// Tag is a git tag on a commit in the timeline's commit range, with that commit's time.
+type Tag struct {
+	Name string `json:"name"`
+	TS   string `json:"ts"`
+}
+
 // ProjectData is everything the dashboard shows for one Project.
 type ProjectData struct {
 	Rows    []Row         `json:"rows"`
 	Sources []SourceTotal `json:"sources"`
 	Events  []Event       `json:"events"`
-	Tags    []string      `json:"tags"`
+	Tags    []Tag         `json:"tags"`
 }
 
 // Snapshot is the state of every Project at one refresh.
@@ -139,10 +145,11 @@ func (c *Collector) Collect() Snapshot {
 				events = append(events, st.eventsAs(label, subagentKinds)...)
 			}
 		}
-		events = append(events, gitCommits(p.Dir, c.base)...)
+		commits, tags := gitHistory(p.Dir, c.base)
+		events = append(events, commits...)
 		sort.SliceStable(rows, func(i, j int) bool { return rows[i].TS < rows[j].TS })
 		sort.SliceStable(events, func(i, j int) bool { return events[i].TS < events[j].TS })
-		s.Projects[p.Name] = ProjectData{Rows: rows, Sources: totals(rows), Events: events, Tags: gitTags(p.Dir)}
+		s.Projects[p.Name] = ProjectData{Rows: rows, Sources: totals(rows), Events: events, Tags: tags}
 	}
 	for path := range c.files {
 		if !live[path] {

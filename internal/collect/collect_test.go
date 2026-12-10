@@ -307,3 +307,59 @@ func TestLongMultiLineDirectiveIsCutAtItsLimit(t *testing.T) {
 		t.Fatalf("want the directive cut at 400 characters, got %q", got)
 	}
 }
+
+// gitAt runs git in dir as the fixture does, with the tagging and committing time set to when.
+func gitAt(t *testing.T, dir, when string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"-c", "tag.gpgsign=false"}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_COMMITTER_DATE="+when, "GIT_AUTHOR_DATE="+when)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (w world) dir(t *testing.T, project string) string {
+	t.Helper()
+	for _, p := range w.projects {
+		if p.Name == project {
+			return p.Dir
+		}
+	}
+	t.Fatalf("no project %q", project)
+	return ""
+}
+
+func TestTagsCarryTheirCommitTime(t *testing.T) {
+	w := buildWorld(t)
+	alpha := w.dir(t, "alpha")
+	// HEAD~1 is "feat: add reader", committed at 10:00:15; the annotated tag is made a day later.
+	gitAt(t, alpha, "2026-01-02T12:00:00+00:00", "tag", "-a", "-m", "stage one", "matt/cr-1", "HEAD~1")
+
+	got := New(w.projects, "main").Collect().Projects["alpha"].Tags
+
+	want := []Tag{{Name: "matt/cr-1", TS: "2026-01-01T10:00:15Z"}, {Name: "v0.1", TS: "2026-01-01T10:00:25Z"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("want each tag with its commit's time, got %+v", got)
+	}
+}
+
+func TestTagsOutsideTheTimelineRangeAreIgnored(t *testing.T) {
+	w := buildWorld(t)
+	// alpha's main holds only "chore: initial", which main..HEAD leaves out.
+	gitAt(t, w.dir(t, "alpha"), "2026-01-02T12:00:00+00:00", "tag", "base-only", "main")
+	// beta has no main, so its latest commits count: "chore: start" at 08:00:00.
+	gitAt(t, w.dir(t, "beta"), "2026-01-02T12:00:00+00:00", "tag", "poteto/cr-0", "HEAD~1")
+
+	got := New(w.projects, "main").Collect()
+
+	if tags := got.Projects["alpha"].Tags; len(tags) != 1 || tags[0].Name != "v0.1" {
+		t.Fatalf("a tag on a commit only on main should not be reported, got %+v", tags)
+	}
+	want := []Tag{{Name: "poteto/cr-0", TS: "2026-01-02T08:00:00Z"}}
+	if tags := got.Projects["beta"].Tags; !reflect.DeepEqual(tags, want) {
+		t.Fatalf("without main, a tag in the latest commits should be reported: got %+v", tags)
+	}
+}

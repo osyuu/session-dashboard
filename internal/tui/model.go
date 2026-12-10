@@ -1,7 +1,8 @@
-// Package tui is the terminal dashboard: four always-visible panels in the style
+// Package tui is the terminal dashboard: five always-visible panels in the style
 // of btop. The Gap panel leads, then the Gap over Elapsed time beside the
-// per-Source breakdown, then one timeline column per Project. The chart cursor
-// and every timeline column follow one shared Elapsed time point.
+// Progress heatmap and the per-Source breakdown, then one timeline column per
+// Project. The chart cursor, the heatmap's highlighted column and every timeline
+// column follow one shared Elapsed time point.
 package tui
 
 import (
@@ -38,7 +39,7 @@ var kinds = []item{
 	{"delegate", "派工"}, {"skill", "skill"}, {"judgement", "判斷"}, {"commit", "commit"},
 }
 
-// One colour per Project, shared by its bar, sparkline, chart line, Sources group
+// One colour per Project, shared by its bar, chart line, heatmap row, Sources group
 // and timeline name; everything else is grey.
 // Three slots because the dashboard compares at most three Projects.
 var slots = []lipgloss.Color{"39", "208", "170"}
@@ -71,7 +72,7 @@ type Model struct {
 	follow        bool          // point tracks the newest stop as data arrives
 	hidden        map[string]bool
 
-	now func() time.Time // wall clock for the Burn rate and sparklines
+	now func() time.Time // wall clock for the Burn rate
 }
 
 func New(collect func() collect.Snapshot) Model {
@@ -145,11 +146,12 @@ func (m Model) View() string {
 		return "載入中…"
 	}
 	l := m.layout()
-	cw := m.chartWidth()
+	cw, pw := m.chartWidth(), m.progressWidth()
 	return lipgloss.JoinVertical(lipgloss.Left,
 		m.header(),
 		m.gapPanel(),
-		lipgloss.JoinHorizontal(lipgloss.Top, m.chartPanel(cw, l.middle), m.sourcesPanel(m.width-cw, l.middle)),
+		lipgloss.JoinHorizontal(lipgloss.Top, m.chartPanel(cw, l.middle), m.progressPanel(pw, l.middle),
+			m.sourcesPanel(m.width-cw-pw, l.middle)),
 		m.timelinePanel(m.width, l.bottom),
 	)
 }
@@ -317,14 +319,16 @@ func (m Model) layout() layout {
 	return layout{gap: gap, middle: rest / 2, bottom: rest - rest/2}
 }
 
-// chartWidth is the chart's share of the middle row; Sources take the rest.
-func (m Model) chartWidth() int { return m.width * 3 / 5 }
+// chartWidth and progressWidth are the chart's and Progress panel's shares of
+// the middle row; Sources take the rest.
+func (m Model) chartWidth() int    { return m.width * 45 / 100 }
+func (m Model) progressWidth() int { return m.width * 25 / 100 }
 
 func (m Model) sourcesPanel(w, h int) string {
 	metric := metrics[m.metric].key
 	inner := w - 4
 	const numW = 7
-	nameW := min(14, inner/3)
+	nameW := min(14, inner*2/5)
 	barW := max(1, inner-nameW-numW-2)
 	var body []string
 	for i, name := range m.snap.Order {
@@ -336,7 +340,188 @@ func (m Model) sourcesPanel(w, h int) string {
 				m.color(i).Render(pad(blocks(r.value, sum, barW), barW, false))+" "+pad(share(r.value, sum), numW, true))
 		}
 	}
-	return panel(w, h, "3 來源 · "+metrics[m.metric].label, "", "", body)
+	return panel(w, h, "4 來源 · "+metrics[m.metric].label, "", "", body)
+}
+
+// milestone is one Milestone and the Elapsed time each Project reached it.
+type milestone struct {
+	name  string
+	at    []time.Duration
+	seen  []bool // whether the Project at the same index reached it
+	first time.Duration
+}
+
+// milestones matches tags by the part of their name after the last "/", keeping
+// each Project's earliest, newest first by the earliest time any Project reached
+// them. A Project without calls has no Elapsed time and reaches none.
+func (m Model) milestones() []milestone {
+	n := len(m.snap.Order)
+	index := map[string]int{}
+	var out []milestone
+	for i, name := range m.snap.Order {
+		p := m.snap.Projects[name]
+		o, ok := origin(p)
+		if !ok {
+			continue
+		}
+		for _, tag := range p.Tags {
+			t, err := time.Parse(time.RFC3339Nano, tag.TS)
+			if err != nil {
+				continue
+			}
+			key := tag.Name[strings.LastIndex(tag.Name, "/")+1:]
+			k, ok := index[key]
+			if !ok {
+				k = len(out)
+				index[key] = k
+				out = append(out, milestone{name: key, at: make([]time.Duration, n), seen: make([]bool, n)})
+			}
+			if e := t.Sub(o); !out[k].seen[i] || e < out[k].at[i] {
+				out[k].at[i], out[k].seen[i] = e, true
+			}
+		}
+	}
+	for k := range out {
+		first := true
+		for i, ok := range out[k].seen {
+			if ok && (first || out[k].at[i] < out[k].first) {
+				out[k].first, first = out[k].at[i], false
+			}
+		}
+	}
+	sort.SliceStable(out, func(a, b int) bool {
+		if out[a].first != out[b].first {
+			return out[a].first > out[b].first
+		}
+		return out[a].name < out[b].name
+	})
+	return out
+}
+
+// progressPanel is a heatmap of each Project's usage over Elapsed time with its
+// Milestones marked, above a legend of when each Project reached each Milestone.
+func (m Model) progressPanel(w, h int) string {
+	metric := metrics[m.metric].key
+	inner := w - 4
+	labelW := 1
+	for i := range m.snap.Order {
+		labelW = max(labelW, min(6, ansi.StringWidth(m.name(i))))
+	}
+	span := max(0, m.newest())
+	step := cellLength(span, max(1, inner-labelW-1))
+	n := int(span/step) + 1
+
+	marks := make([][]bool, len(m.snap.Order))
+	for i := range marks {
+		marks[i] = make([]bool, n)
+	}
+	ms := m.milestones()
+	for _, x := range ms {
+		for i, ok := range x.seen {
+			if ok && x.at[i] >= 0 && int(x.at[i]/step) < n {
+				marks[i][x.at[i]/step] = true
+			}
+		}
+	}
+	// The time point's cell, or -1 before Elapsed time 0, so every cell is after it.
+	at := -1
+	if m.point >= 0 {
+		at = int(m.point / step)
+	}
+	values := make([][]float64, len(m.snap.Order))
+	top := 0.0
+	for i := range m.snap.Order {
+		values[i] = make([]float64, n)
+		for _, c := range m.calls(i) {
+			if k := int(c.at / step); k < n {
+				values[i][k] += value(c.usage, metric)
+				top = math.Max(top, values[i][k])
+			}
+		}
+	}
+
+	var body []string
+	for i := range m.snap.Order {
+		label := m.color(i).Bold(true).Render(pad(m.name(i), labelW, false)) + " "
+		if m.calls(i) == nil {
+			body = append(body, label+muted.Render("還沒有資料"))
+			continue
+		}
+		var b strings.Builder
+		for k := range n {
+			cell := shade(values[i][k], top)
+			if marks[i][k] {
+				cell = "◆"
+			}
+			style := m.color(i)
+			if k > at {
+				style = muted
+			}
+			if k == at {
+				style = style.Background(cursor.GetBackground())
+			}
+			b.WriteString(style.Render(cell))
+		}
+		body = append(body, label+b.String())
+	}
+	axis, end := elapsed(0), elapsed(span)
+	if gap := n - ansi.StringWidth(axis) - ansi.StringWidth(end); gap >= 1 {
+		axis += strings.Repeat(" ", gap) + end
+	}
+	body = append(body, strings.Repeat(" ", labelW+1)+muted.Render(axis))
+
+	room := h - 2 - len(body)
+	for _, x := range ms {
+		if room <= 0 {
+			break
+		}
+		entry := x.name
+		for i, ok := range x.seen {
+			if ok {
+				entry += " " + m.color(i).Render(elapsed(x.at[i]))
+			} else {
+				entry += " —"
+			}
+		}
+		body = append(body, entry)
+		room--
+	}
+	return panel(w, h, "3 進度 · "+metrics[m.metric].label, "", muted.Render("每格 "+cellLabel(step)), body)
+}
+
+// cellSteps are the heatmap's cell lengths, smallest first; past the last it takes whole hours.
+var cellSteps = []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute,
+	15 * time.Minute, 30 * time.Minute, time.Hour}
+
+// cellLength is the smallest cell length that fits Elapsed time 0 to span into n cells.
+func cellLength(span time.Duration, n int) time.Duration {
+	fits := func(step time.Duration) bool { return int(span/step)+1 <= n }
+	for _, step := range cellSteps {
+		if fits(step) {
+			return step
+		}
+	}
+	step := 2 * time.Hour
+	for !fits(step) {
+		step += time.Hour
+	}
+	return step
+}
+
+func cellLabel(step time.Duration) string {
+	if step < time.Hour {
+		return fmt.Sprintf("%d 分", int(step/time.Minute))
+	}
+	return fmt.Sprintf("%d 小時", int(step/time.Hour))
+}
+
+// shade is one of four shades for v against the largest cell top, or blank for zero.
+func shade(v, top float64) string {
+	if v <= 0 || top <= 0 {
+		return " "
+	}
+	shades := []string{"░", "▒", "▓", "█"}
+	return shades[min(len(shades)-1, max(0, int(math.Ceil(v/top*float64(len(shades))))-1))]
 }
 
 // listedSubagents is how many subagents the Sources panel lists per Project
@@ -413,7 +598,7 @@ func (m Model) timelinePanel(w, h int) string {
 		}
 		body = append(body, strings.Join(cells, edge.Render(sep)))
 	}
-	return panel(w, h, "4 時間線", muted.Render(m.chips()), muted.Render("←/→ 呼叫 · ↑/↓ 事件 · 1–8 篩選"), body)
+	return panel(w, h, "5 時間線", muted.Render(m.chips()), muted.Render("←/→ 呼叫 · ↑/↓ 事件 · 1–8 篩選"), body)
 }
 
 // column is the i-th Project's timeline lines at width w.
@@ -837,30 +1022,24 @@ func gapLabels(totals []float64, called []bool) []string {
 }
 
 func (m Model) gapPanel() string {
-	metric := metrics[m.metric].key
 	totals, called := m.totals()
 	largest := slices.Max(append([]float64{0}, totals...))
 	gaps := gapLabels(totals, called)
 
 	const nameW, numW, gapW, burnW = 16, 8, 14, 10
-	barW := max(10, m.width-4-nameW-numW-gapW-sparkCells-burnW-5)
+	barW := max(10, m.width-4-nameW-numW-gapW-burnW-4)
 	now := m.now()
 	var body []string
 	for i, name := range m.snap.Order {
 		p := m.snap.Projects[name]
-		label := m.name(i)
-		if len(p.Tags) > 0 {
-			label += " " + strings.Join(p.Tags, " ")
-		}
 		var bar string
 		if len(p.Rows) == 0 {
 			bar = muted.Render(pad("還沒有 transcript 資料", barW, false))
 		} else {
 			bar = m.color(i).Render(pad(blocks(totals[i], largest, barW), barW, false))
 		}
-		body = append(body, m.color(i).Bold(true).Render(pad(label, nameW, false))+" "+bar+" "+
-			pad(human(totals[i]), numW, true)+" "+pad(gaps[i], gapW, false)+" "+
-			m.color(i).Render(spark(p.Rows, metric, now))+" "+pad(m.burnRate(i, now), burnW, true))
+		body = append(body, m.color(i).Bold(true).Render(pad(m.name(i), nameW, false))+" "+bar+" "+
+			pad(human(totals[i]), numW, true)+" "+pad(gaps[i], gapW, false)+" "+pad(m.burnRate(i, now), burnW, true))
 	}
 	foot := disclaimer
 	if m.disclaimerOnChart() {
@@ -909,37 +1088,4 @@ func (m Model) burnRate(i int, now time.Time) string {
 		return "閒置"
 	}
 	return human(sum/burnWindow.Minutes()) + "/分"
-}
-
-// sparkCells is the sparkline's length: one cell a minute, the current minute rightmost.
-const sparkCells = 15
-
-// spark draws a Project's usage per minute in metric, scaled to its own busiest minute.
-func spark(rows []collect.Row, metric string, now time.Time) string {
-	var cells [sparkCells]float64
-	current := now.Truncate(time.Minute)
-	for _, r := range rows {
-		t, err := time.Parse(time.RFC3339Nano, r.TS)
-		if err != nil || t.After(now) {
-			continue
-		}
-		back := int(current.Sub(t.Truncate(time.Minute)) / time.Minute)
-		if back < sparkCells {
-			cells[sparkCells-1-back] += value(r.Usage, metric)
-		}
-	}
-	top := 0.0
-	for _, v := range cells {
-		top = math.Max(top, v)
-	}
-	levels := []rune("▁▂▃▄▅▆▇█")
-	var b strings.Builder
-	for _, v := range cells {
-		if v <= 0 {
-			b.WriteRune(' ')
-			continue
-		}
-		b.WriteRune(levels[min(len(levels)-1, int(math.Ceil(v/top*float64(len(levels))))-1)])
-	}
-	return b.String()
 }
