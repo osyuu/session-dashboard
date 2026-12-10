@@ -407,7 +407,11 @@ func (m Model) progressPanel(w, h int) string {
 	for i := range m.snap.Order {
 		labelW = max(labelW, min(6, ansi.StringWidth(m.name(i))))
 	}
-	span := max(0, m.newest())
+	// Every call and event, shown or not, so hiding a kind never rescales the grid.
+	span := time.Duration(0)
+	for _, e := range append(m.callStops(), m.eventTimes(false)...) {
+		span = max(span, e)
+	}
 	step := cellLength(span, max(1, inner-labelW-1))
 	n := int(span/step) + 1
 

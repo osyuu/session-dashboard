@@ -873,10 +873,10 @@ func TestMilestonesAreMarkedInTheCellTheyWereReached(t *testing.T) {
 	}
 }
 
-func TestCellLengthFitsTheRunIntoThePanel(t *testing.T) {
+func TestCellLengthFitsElapsedTimeIntoThePanel(t *testing.T) {
 	// 15 cells: +58:00 fits in 12 five-minute cells but not in 30 two-minute ones.
 	if r := progressLine(t, screen(showing(progressSnapshot(), refreshedAt)), "每格"); !strings.Contains(r, "每格 5 分") {
-		t.Fatalf("a 58-minute run should take 5-minute cells: %q", r)
+		t.Fatalf("+58:00 should take 5-minute cells: %q", r)
 	}
 	// A call at +3:00:00 needs 13 fifteen-minute cells; ten-minute ones would take 19.
 	snap := progressSnapshot()
@@ -884,7 +884,7 @@ func TestCellLengthFitsTheRunIntoThePanel(t *testing.T) {
 	beta.Rows = append(beta.Rows, row("2026-01-01T14:00:00Z", collect.Usage{Output: 1}))
 	snap.Projects["beta"] = beta
 	if r := progressLine(t, screen(showing(snap, refreshedAt)), "每格"); !strings.Contains(r, "每格 15 分") {
-		t.Fatalf("a three-hour run should take 15-minute cells: %q", r)
+		t.Fatalf("+3:00:00 should take 15-minute cells: %q", r)
 	}
 }
 
@@ -987,5 +987,26 @@ func TestProgressPanelFitsTheSmallestTerminal(t *testing.T) {
 	}
 	if !strings.Contains(s, "每格") {
 		t.Fatalf("the cell length should stay on the Progress panel's border:\n%s", s)
+	}
+}
+
+func TestHidingAKindDoesNotRescaleTheHeatmap(t *testing.T) {
+	// alpha's commit at +1:40:00 is past its last call and carries cr-3. Reaching it takes
+	// 21 five-minute cells or 11 ten-minute ones, and 15 fit.
+	snap := progressSnapshot()
+	alpha := snap.Projects["alpha"]
+	alpha.Events = []collect.Event{{TS: "2026-01-01T11:40:00Z", Kind: "commit", Actor: "git", Text: "abc feat: done"}}
+	alpha.Tags = append(append([]collect.Tag{}, alpha.Tags...), collect.Tag{Name: "a/cr-3", TS: "2026-01-01T11:40:00Z"})
+	snap.Projects["alpha"] = alpha
+
+	shown := screen(showing(snap, refreshedAt))
+	hidden := screen(send(showing(snap, refreshedAt), key("8")))
+	for _, s := range []string{shown, hidden} {
+		if r := progressLine(t, s, "每格"); !strings.Contains(r, "每格 10 分") {
+			t.Fatalf("+1:40:00 needs 11 ten-minute cells whether commits show or not: %q", r)
+		}
+		if got := diamonds(progressLine(t, s, "alpha")); !slices.Contains(got, 10) {
+			t.Fatalf("cr-3 at +1:40:00 should stay in cell 10 with commits hidden, got ◆ at %v", got)
+		}
 	}
 }
