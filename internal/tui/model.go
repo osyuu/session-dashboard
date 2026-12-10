@@ -260,7 +260,7 @@ func (m Model) readout(width int) string {
 	base := m.baseline()
 	var names, values []string
 	var colors []int
-	for i, name := range m.snap.Order {
+	for i := range m.snap.Order {
 		calls := m.calls(i)
 		if calls == nil {
 			continue
@@ -274,7 +274,7 @@ func (m Model) readout(width int) string {
 		default:
 			values = append(values, signed(v-upTo(m.calls(base), metric, m.point)))
 		}
-		names = append(names, name)
+		names = append(names, m.name(i))
 		colors = append(colors, i)
 	}
 	at := elapsed(m.point)
@@ -328,18 +328,53 @@ func (m Model) sourcesPanel(w, h int) string {
 	for i, name := range m.snap.Order {
 		p := m.snap.Projects[name]
 		sum := total(p, metric)
-		body = append(body, m.color(i).Bold(true).Render(short(name))+muted.Render(" "+human(sum)))
-		sources := append([]collect.SourceTotal(nil), p.Sources...)
-		sort.SliceStable(sources, func(a, b int) bool {
-			return value(sources[a].Usage, metric) > value(sources[b].Usage, metric)
-		})
-		for _, s := range sources {
-			v := value(s.Usage, metric)
-			body = append(body, muted.Render(pad(s.Source, nameW, false))+" "+
-				m.color(i).Render(pad(blocks(v, sum, barW), barW, false))+" "+pad(human(v), numW, true))
+		body = append(body, m.color(i).Bold(true).Render(short(m.name(i)))+muted.Render(" "+human(sum)))
+		for _, r := range sourceRows(p.Sources, metric) {
+			body = append(body, muted.Render(pad(r.label, nameW, false))+" "+
+				m.color(i).Render(pad(blocks(r.value, sum, barW), barW, false))+" "+pad(share(r.value, sum), numW, true))
 		}
 	}
 	return panel(w, h, "3 來源 · "+metrics[m.metric].label, "", "", body)
+}
+
+// listedSubagents is how many subagents the Sources panel lists per Project
+// before folding the rest, so three heavily delegating Projects still fit.
+const listedSubagents = 4
+
+type sourceRow struct {
+	label string
+	value float64
+}
+
+// sourceRows is main first, then subagents largest first in metric, with more
+// than one left over after listedSubagents folded into one row.
+func sourceRows(sources []collect.SourceTotal, metric string) []sourceRow {
+	var main, subs []sourceRow
+	for _, s := range sources {
+		r := sourceRow{s.Source, value(s.Usage, metric)}
+		if s.Source == "main" {
+			main = append(main, r)
+		} else {
+			subs = append(subs, r)
+		}
+	}
+	sort.SliceStable(subs, func(a, b int) bool { return subs[a].value > subs[b].value })
+	if len(subs) > listedSubagents+1 {
+		rest := sourceRow{label: fmt.Sprintf("其他 %d 個", len(subs)-listedSubagents)}
+		for _, r := range subs[listedSubagents:] {
+			rest.value += r.value
+		}
+		subs = append(subs[:listedSubagents], rest)
+	}
+	return append(main, subs...)
+}
+
+// share is v as a percentage of sum, 0.0% when sum is zero.
+func share(v, sum float64) string {
+	if sum <= 0 {
+		return "0.0%"
+	}
+	return fmt.Sprintf("%.1f%%", v/sum*100)
 }
 
 func (m Model) chips() string {
@@ -361,8 +396,8 @@ func (m Model) timelinePanel(w, h int) string {
 	n := len(m.snap.Order)
 	colW := max(1, (w-4-ansi.StringWidth(sep)*(n-1))/n)
 	cols := make([][]string, n)
-	for i, name := range m.snap.Order {
-		cols[i] = append([]string{m.color(i).Bold(true).Render(name)}, m.column(i, colW)...)
+	for i := range m.snap.Order {
+		cols[i] = append([]string{m.color(i).Bold(true).Render(m.name(i))}, m.column(i, colW)...)
 	}
 	var body []string
 	for r := range max(0, h-2) {
@@ -683,6 +718,42 @@ func elapsed(d time.Duration) string {
 	return fmt.Sprintf("%s%d:%02d", sign, s/60, s%60)
 }
 
+// displayNames are the Project names in order with the prefix every one of them
+// shares dropped, cut back to just after its last "-", "_" or ".". Names stay
+// whole when there is one Project, no such prefix, or dropping it would empty a name.
+func displayNames(names []string) []string {
+	out := append([]string(nil), names...)
+	if len(names) < 2 {
+		return out
+	}
+	prefix := []rune(names[0])
+	for _, n := range names[1:] {
+		r := []rune(n)
+		k := 0
+		for k < len(prefix) && k < len(r) && prefix[k] == r[k] {
+			k++
+		}
+		prefix = prefix[:k]
+	}
+	cut := strings.LastIndexAny(string(prefix), "-_.")
+	if cut < 0 {
+		return out
+	}
+	drop := cut + 1
+	for _, n := range names {
+		if len(n) == drop {
+			return out
+		}
+	}
+	for i, n := range names {
+		out[i] = n[drop:]
+	}
+	return out
+}
+
+// name is the i-th Project's display name.
+func (m Model) name(i int) string { return displayNames(m.snap.Order)[i] }
+
 // short cuts a Project name where it shares a line with other text.
 func short(name string) string { return ansi.Truncate(name, 16, "…") }
 
@@ -775,7 +846,7 @@ func (m Model) gapPanel() string {
 	var body []string
 	for i, name := range m.snap.Order {
 		p := m.snap.Projects[name]
-		label := name
+		label := m.name(i)
 		if len(p.Tags) > 0 {
 			label += " " + strings.Join(p.Tags, " ")
 		}
@@ -787,7 +858,7 @@ func (m Model) gapPanel() string {
 		}
 		body = append(body, m.color(i).Bold(true).Render(pad(label, nameW, false))+" "+bar+" "+
 			pad(human(totals[i]), numW, true)+" "+pad(gaps[i], gapW, false)+" "+
-			m.color(i).Render(spark(p.Rows, metric, now))+" "+pad(burn(p.Rows, metric, now), burnW, true))
+			m.color(i).Render(spark(p.Rows, metric, now))+" "+pad(m.burnRate(i, now), burnW, true))
 	}
 	foot := disclaimer
 	if m.disclaimerOnChart() {
@@ -808,17 +879,29 @@ func blocks(v, top float64, w int) string {
 // burnWindow is how far back the Burn rate looks.
 const burnWindow = 5 * time.Minute
 
-// burn is the usage per minute in metric over the burnWindow before now, or idle without calls.
-func burn(rows []collect.Row, metric string, now time.Time) string {
-	from := now.Add(-burnWindow)
+// burnRate is the i-th Project's Burn rate: over the burnWindow of wall-clock
+// time before now while the time point follows new data, else over the
+// burnWindow of the Project's own Elapsed time before the time point.
+func (m Model) burnRate(i int, now time.Time) string {
+	metric := metrics[m.metric].key
 	sum, calls := 0.0, 0
-	for _, r := range rows {
-		t, err := time.Parse(time.RFC3339Nano, r.TS)
-		if err != nil || t.Before(from) || t.After(now) {
-			continue
+	if m.follow {
+		from := now.Add(-burnWindow)
+		for _, r := range m.snap.Projects[m.snap.Order[i]].Rows {
+			t, err := time.Parse(time.RFC3339Nano, r.TS)
+			if err != nil || t.Before(from) || t.After(now) {
+				continue
+			}
+			sum += value(r.Usage, metric)
+			calls++
 		}
-		sum += value(r.Usage, metric)
-		calls++
+	} else {
+		for _, c := range m.calls(i) {
+			if c.at >= m.point-burnWindow && c.at <= m.point {
+				sum += value(c.usage, metric)
+				calls++
+			}
+		}
 	}
 	if calls == 0 {
 		return "閒置"

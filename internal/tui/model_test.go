@@ -494,8 +494,8 @@ func TestMetricIsNamedOnEveryPanel(t *testing.T) {
 		}
 	}
 	// alpha's only Source took all 7000 cache read tokens.
-	if r := lineWith(t, s, "main", "7.0k"); !strings.Contains(r, "█") {
-		t.Fatalf("alpha's main Source should show a full share bar and 7.0k: %q", r)
+	if r := lineWith(t, s, "main", "100.0%"); !strings.Contains(r, "█") {
+		t.Fatalf("alpha's main Source should show a full share bar and 100.0%%: %q", r)
 	}
 }
 
@@ -585,5 +585,202 @@ func TestLongSingleLineEventWrapsInFull(t *testing.T) {
 	// 70 words of 3 characters wrap to seven lines of the 44-wide column.
 	if !strings.Contains(s, "w70") || strings.Contains(lineWith(t, s, "w70"), "…") {
 		t.Fatalf("a single-line event should wrap in full, uncut:\n%s", s)
+	}
+}
+
+// withSources gives alpha one call whose usage is the sum of the given Sources',
+// so each Source's share is its usage over that sum in any Metric.
+func withSources(srcs ...collect.SourceTotal) collect.Snapshot {
+	snap := fixedSnapshot()
+	var sum collect.Usage
+	for _, s := range srcs {
+		sum.Input += s.Usage.Input
+		sum.CacheWrite += s.Usage.CacheWrite
+		sum.CacheRead += s.Usage.CacheRead
+		sum.Output += s.Usage.Output
+	}
+	alpha := snap.Projects["alpha"]
+	alpha.Rows = []collect.Row{row("2026-01-01T10:00:03.000Z", sum)}
+	alpha.Sources = srcs
+	snap.Projects["alpha"] = alpha
+	return snap
+}
+
+func source(name string, output int64) collect.SourceTotal {
+	return collect.SourceTotal{Source: name, Calls: 1, Usage: collect.Usage{Output: output}}
+}
+
+func TestSourceReadsAsItsShareOfTheProjectTotal(t *testing.T) {
+	// Weighted is output × 5: alpha 1000 × 5 = 5000, main 475 of 1000, sub: a 525.
+	s := screen(showing(withSources(source("main", 475), source("sub: a", 525)), refreshedAt))
+
+	if r := lineWith(t, s, "main"); !strings.Contains(r, "47.5%") || strings.Contains(r, "2.4k") {
+		t.Fatalf("main should read 47.5%%, not its absolute 2.4k: %q", r)
+	}
+	if r := lineWith(t, s, "sub: a"); !strings.Contains(r, "52.5%") {
+		t.Fatalf("sub: a should read 52.5%%: %q", r)
+	}
+	if !strings.Contains(s, "alpha 5.0k") {
+		t.Fatalf("alpha's heading in Sources should keep its absolute total 5.0k:\n%s", s)
+	}
+}
+
+func TestSourcesListMainAndTheFourLargestSubagents(t *testing.T) {
+	// Of 1000 output: sub: e 40 and sub: f 30 fold into one row of 70, 7.0%.
+	six := withSources(source("sub: a", 200), source("main", 400), source("sub: f", 30), source("sub: b", 150),
+		source("sub: e", 40), source("sub: c", 100), source("sub: d", 80))
+	s := screen(showing(six, refreshedAt))
+
+	order := []string{"main", "sub: a", "sub: b", "sub: c", "sub: d", "其他 2 個"}
+	last := -1
+	for _, name := range order {
+		at := strings.Index(s, name)
+		if at < last {
+			t.Fatalf("Sources should list %q in that order:\n%s", order, s)
+		}
+		last = at
+	}
+	if r := lineWith(t, s, "其他 2 個"); !strings.Contains(r, "7.0%") {
+		t.Fatalf("the folded row should read 40 + 30 = 70 of 1000, 7.0%%: %q", r)
+	}
+	if strings.Contains(s, "sub: e") || strings.Contains(s, "sub: f") {
+		t.Fatalf("the two smallest subagents should be folded:\n%s", s)
+	}
+
+	// With five subagents the one left over is listed, not folded.
+	five := withSources(source("main", 430), source("sub: a", 200), source("sub: b", 150),
+		source("sub: c", 100), source("sub: d", 80), source("sub: e", 40))
+	s = screen(showing(five, refreshedAt))
+	if r := lineWith(t, s, "sub: e"); !strings.Contains(r, "4.0%") || strings.Contains(s, "其他") {
+		t.Fatalf("a single remaining subagent should be listed at 4.0%%:\n%s", s)
+	}
+}
+
+func TestMetricKeyReRanksTheListedSubagents(t *testing.T) {
+	// Weighted, sub: e (40×5 + 20×0.1 = 202) and sub: f (30×5 + 30×0.1 = 153) are the
+	// two smallest and fold. In cache read only they have any: f 30 and e 20 of 50.
+	withRead := func(name string, output, read int64) collect.SourceTotal {
+		return collect.SourceTotal{Source: name, Calls: 1, Usage: collect.Usage{Output: output, CacheRead: read}}
+	}
+	snap := withSources(source("main", 400), source("sub: a", 200), source("sub: b", 150), source("sub: c", 100),
+		source("sub: d", 80), withRead("sub: e", 40, 20), withRead("sub: f", 30, 30))
+
+	if s := screen(showing(snap, refreshedAt)); strings.Contains(s, "sub: e") || strings.Contains(s, "sub: f") {
+		t.Fatalf("weighted, sub: e and sub: f should be folded:\n%s", s)
+	}
+	s := screen(send(showing(snap, refreshedAt), key("m")))
+	if f, e := lineWith(t, s, "sub: f"), lineWith(t, s, "sub: e"); !strings.Contains(f, "60.0%") || !strings.Contains(e, "40.0%") ||
+		strings.Index(s, "sub: f") > strings.Index(s, "sub: e") {
+		t.Fatalf("in cache read sub: f (60.0%%) then sub: e (40.0%%) should lead the subagents:\n%s", s)
+	}
+	if r := lineWith(t, s, "其他 2 個"); !strings.Contains(r, "0.0%") {
+		t.Fatalf("two of the subagents without cache read should fold at 0.0%%: %q", r)
+	}
+}
+
+// renamed is fixedSnapshot with alpha, beta (and a third Project copied from beta) under the given names.
+func renamed(names ...string) collect.Snapshot {
+	snap := fixedSnapshot()
+	data := []collect.ProjectData{snap.Projects["alpha"], snap.Projects["beta"], snap.Projects["beta"]}
+	snap.Projects = map[string]collect.ProjectData{}
+	for i, n := range names {
+		snap.Projects[n] = data[i]
+	}
+	snap.Order = names
+	return snap
+}
+
+func TestNamesDropThePrefixEveryProjectShares(t *testing.T) {
+	s := screen(showing(renamed("tdd-arena-matt", "tdd-arena-poteto"), refreshedAt))
+
+	if strings.Contains(s, "tdd-arena") {
+		t.Fatalf("the shared prefix tdd-arena- should be dropped everywhere:\n%s", s)
+	}
+	if r := lineWith(t, s, "poteto"); !strings.Contains(r, "基準") {
+		t.Fatalf("the Gap panel should name poteto, the Baseline: %q", r)
+	}
+	if r := lineWith(t, s, "2 走勢"); !strings.Contains(r, "matt +3.3k") || !strings.Contains(r, "poteto 基準") {
+		t.Fatalf("the chart readout should name matt and poteto: %q", r)
+	}
+	if !strings.Contains(s, "matt 5.0k") || !strings.Contains(s, "poteto 1.7k") {
+		t.Fatalf("the Sources headings should name matt and poteto:\n%s", s)
+	}
+	if !regexp.MustCompile(`(?m)^│ matt +│ poteto +│$`).MatchString(s) {
+		t.Fatalf("the timeline columns should be headed matt and poteto:\n%s", s)
+	}
+}
+
+func TestNamesStayWholeWithoutASharedPrefixAtASeparator(t *testing.T) {
+	for _, names := range [][]string{{"app", "app2"}, {"x-", "x-y"}, {"tdd-arena-matt"}} {
+		s := screen(showing(renamed(names...), refreshedAt))
+		for _, n := range names {
+			if !strings.Contains(s, n+" ") {
+				t.Fatalf("with Projects %q, %q should stay whole:\n%s", names, n, s)
+			}
+		}
+	}
+}
+
+func TestBurnRateFollowsTheTimePointOnceMovedBack(t *testing.T) {
+	// Weighted is output × 5. alpha calls at +0:00, +6:00 (1000) and +8:00 (1500);
+	// beta, started an hour later, at +0:00, +2:00 (5000) and +10:00. The newest stop is +10:00.
+	snap := fixedSnapshot()
+	snap.Projects["alpha"] = collect.ProjectData{Rows: []collect.Row{
+		row("2026-01-01T10:00:00.000Z", collect.Usage{Output: 100}),
+		row("2026-01-01T10:06:00.000Z", collect.Usage{Output: 200}),
+		row("2026-01-01T10:08:00.000Z", collect.Usage{Output: 300}),
+	}}
+	snap.Projects["beta"] = collect.ProjectData{Rows: []collect.Row{
+		row("2026-01-01T11:00:00.000Z", collect.Usage{Output: 50}),
+		row("2026-01-01T11:02:00.000Z", collect.Usage{Output: 1000}),
+		row("2026-01-01T11:10:00.000Z", collect.Usage{Output: 10}),
+	}}
+	// At 11:20 on the wall clock neither Project called in the last five minutes.
+	m := showing(snap, time.Date(2026, 1, 1, 11, 20, 0, 0, time.UTC))
+
+	// At +8:00 the window is +3:00 to +8:00: alpha (1000 + 1500) ÷ 5 = 500; beta's +2:00 is outside.
+	s := screen(send(m, key("left")))
+	if r := lineWith(t, s, "alpha"); !strings.Contains(r, "500/分") {
+		t.Fatalf("at +8:00 alpha should burn 500 a minute: %q", r)
+	}
+	if r := lineWith(t, s, "beta"); !strings.Contains(r, "閒置") {
+		t.Fatalf("at +8:00 beta made no call since +3:00 and should be idle: %q", r)
+	}
+	// At +6:00 the window is +1:00 to +6:00: alpha 1000 ÷ 5 = 200, beta 5000 ÷ 5 = 1.0k.
+	s = screen(send(m, key("left"), key("left")))
+	if r := lineWith(t, s, "alpha"); !strings.Contains(r, "200/分") {
+		t.Fatalf("at +6:00 alpha should burn 200 a minute: %q", r)
+	}
+	if r := lineWith(t, s, "beta"); !strings.Contains(r, "1.0k/分") {
+		t.Fatalf("at +6:00 beta, read on its own Elapsed time, should burn 1.0k a minute: %q", r)
+	}
+	// Back at the newest stop the wall clock returns: both idle at 11:20.
+	s = screen(send(m, key("left"), key("left"), key("right"), key("right")))
+	for _, name := range []string{"alpha", "beta"} {
+		if r := lineWith(t, s, name); !strings.Contains(r, "閒置") {
+			t.Fatalf("back at the newest stop %s should read the wall clock and be idle: %q", name, r)
+		}
+	}
+}
+
+func TestThreeProjectsWithManySourcesFitTheSmallestTerminal(t *testing.T) {
+	srcs := []collect.SourceTotal{source("main", 100)}
+	for i := 1; i <= 19; i++ {
+		srcs = append(srcs, source(fmt.Sprintf("sub: worker %d", i), int64(i)))
+	}
+	snap := withSources(srcs...)
+	alpha := snap.Projects["alpha"]
+	snap.Order = []string{"alpha", "beta", "gamma"}
+	snap.Projects["beta"], snap.Projects["gamma"] = alpha, alpha
+
+	s := screen(showing(snap, refreshedAt))
+	lines := strings.Split(s, "\n")
+	for _, line := range lines {
+		if w := ansi.StringWidth(line); w > 100 {
+			t.Fatalf("line is %d columns wide, the terminal cuts it at 100: %q", w, line)
+		}
+	}
+	if len(lines) > 30 {
+		t.Fatalf("view is %d lines, taller than the 30-line terminal:\n%s", len(lines), s)
 	}
 }
