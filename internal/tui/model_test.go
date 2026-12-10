@@ -376,6 +376,24 @@ func TestNegativeDifferenceWhileTheBaselineWasAhead(t *testing.T) {
 	}
 }
 
+func TestNegativeAxisLabelsAreAbbreviated(t *testing.T) {
+	// Weighted: beta 500k at +0:02 while alpha has 50, so the chart dips to about -500k.
+	snap := fixedSnapshot()
+	snap.Projects["alpha"] = collect.ProjectData{Rows: []collect.Row{
+		row("2026-01-01T10:00:00.000Z", collect.Usage{Output: 10}),
+		row("2026-01-01T10:00:10.000Z", collect.Usage{Output: 1_000_000}),
+	}}
+	snap.Projects["beta"] = collect.ProjectData{Rows: []collect.Row{row("2026-01-01T10:00:02.000Z", collect.Usage{Output: 100_000})}}
+	s := screen(showing(snap, refreshedAt))
+
+	if raw := regexp.MustCompile(`-\d{4,}`).FindString(s); raw != "" {
+		t.Fatalf("negative axis label %q should be abbreviated:\n%s", raw, s)
+	}
+	if !regexp.MustCompile(`-\d+(\.\d)?k`).MatchString(s) {
+		t.Fatalf("expected an abbreviated negative label such as -500.0k:\n%s", s)
+	}
+}
+
 func TestSingleProjectHasNoDifferencesOnTheChartBorder(t *testing.T) {
 	snap := fixedSnapshot()
 	snap.Order = []string{"alpha"}

@@ -623,6 +623,9 @@ func value(u collect.Usage, metric string) float64 {
 }
 
 func human(n float64) string {
+	if n < 0 {
+		return "-" + human(-n)
+	}
 	switch {
 	case n >= 1e6:
 		return fmt.Sprintf("%.2fM", n/1e6)
@@ -635,7 +638,7 @@ func human(n float64) string {
 // signed is a difference with its sign, so a Baseline ahead reads as negative.
 func signed(n float64) string {
 	if n < 0 {
-		return "-" + human(-n)
+		return human(n)
 	}
 	return "+" + human(n)
 }
