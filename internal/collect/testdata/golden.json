@@ -1,0 +1,243 @@
+{
+ "base": "main",
+ "order": [
+  "alpha",
+  "beta"
+ ],
+ "projects": {
+  "alpha": {
+   "events": [
+    {
+     "actor": "你",
+     "kind": "command",
+     "text": "/tdd build the reader",
+     "ts": "2026-01-01T10:00:00.000Z"
+    },
+    {
+     "actor": "你",
+     "kind": "directive",
+     "text": "請用 Go 重寫這個 dashboard",
+     "ts": "2026-01-01T10:00:01.000Z"
+    },
+    {
+     "actor": "主 agent",
+     "kind": "judgement",
+     "text": "I chose Go instead of C++ because of distribution.",
+     "ts": "2026-01-01T10:00:03.000Z"
+    },
+    {
+     "actor": "主 agent",
+     "kind": "question",
+     "text": "Which language?；Keep the web UI?",
+     "ts": "2026-01-01T10:00:03.000Z"
+    },
+    {
+     "actor": "主 agent",
+     "kind": "delegate",
+     "text": "[Explore/haiku] explore the repo",
+     "ts": "2026-01-01T10:00:04.000Z"
+    },
+    {
+     "actor": "你",
+     "kind": "answer",
+     "text": "\"Which language?\"=\"Go\", \"Keep the web UI?\"=\"No\"",
+     "ts": "2026-01-01T10:00:05.000Z"
+    },
+    {
+     "actor": "主 agent",
+     "kind": "skill",
+     "text": "tdd reader",
+     "ts": "2026-01-01T10:00:06.000Z"
+    },
+    {
+     "actor": "主 agent",
+     "kind": "delegate",
+     "text": "→ worker: carry on with ticket 2",
+     "ts": "2026-01-01T10:00:06.000Z"
+    },
+    {
+     "actor": "主 agent",
+     "kind": "delegate",
+     "text": "[default] plain helper",
+     "ts": "2026-01-01T10:00:08.000Z"
+    },
+    {
+     "actor": "主 agent",
+     "kind": "judgement",
+     "text": "Rather than a watcher, we poll. This is a trade-off.",
+     "ts": "2026-01-01T10:00:08.000Z"
+    },
+    {
+     "actor": "你",
+     "kind": "directive",
+     "text": "改成用 scratch 第二段",
+     "ts": "2026-01-01T10:00:10.000Z"
+    },
+    {
+     "actor": "git",
+     "kind": "commit",
+     "text": "8fac28f feat: add reader",
+     "ts": "2026-01-01T10:00:15Z"
+    },
+    {
+     "actor": "sub: ticket 03",
+     "kind": "judgement",
+     "text": "Decided to skip the cache layer.",
+     "ts": "2026-01-01T10:00:21.000Z"
+    },
+    {
+     "actor": "sub: ticket 03",
+     "kind": "question",
+     "text": "Cache or not?",
+     "ts": "2026-01-01T10:00:21.000Z"
+    },
+    {
+     "actor": "sub: ticket 03",
+     "kind": "delegate",
+     "text": "[low] nested",
+     "ts": "2026-01-01T10:00:24.000Z"
+    },
+    {
+     "actor": "git",
+     "kind": "commit",
+     "text": "0f51c8f fix: handle partial lines",
+     "ts": "2026-01-01T10:00:25Z"
+    }
+   ],
+   "rows": [
+    {
+     "cache_read": 0,
+     "cache_write": 2000,
+     "input": 10,
+     "output": 50,
+     "source": "main",
+     "ts": "2026-01-01T10:00:03.000Z"
+    },
+    {
+     "cache_read": 3000,
+     "cache_write": 100,
+     "input": 5,
+     "output": 0,
+     "source": "main",
+     "ts": "2026-01-01T10:00:06.000Z"
+    },
+    {
+     "cache_read": 4000,
+     "cache_write": 0,
+     "input": 1,
+     "output": 300,
+     "source": "main",
+     "ts": "2026-01-01T10:00:08.000Z"
+    },
+    {
+     "cache_read": 700,
+     "cache_write": 500,
+     "input": 3,
+     "output": 40,
+     "source": "sub: ticket 03",
+     "ts": "2026-01-01T10:00:21.000Z"
+    },
+    {
+     "cache_read": 900,
+     "cache_write": 0,
+     "input": 1,
+     "output": 20,
+     "source": "sub: ticket 03",
+     "ts": "2026-01-01T10:00:24.000Z"
+    },
+    {
+     "cache_read": 20,
+     "cache_write": 10,
+     "input": 2,
+     "output": 30,
+     "source": "sub: worker 2",
+     "ts": "2026-01-01T10:00:31.000Z"
+    }
+   ],
+   "sources": [
+    {
+     "cache_read": 7000,
+     "cache_write": 2100,
+     "calls": 3,
+     "input": 16,
+     "output": 350,
+     "source": "main"
+    },
+    {
+     "cache_read": 1600,
+     "cache_write": 500,
+     "calls": 2,
+     "input": 4,
+     "output": 60,
+     "source": "sub: ticket 03"
+    },
+    {
+     "cache_read": 20,
+     "cache_write": 10,
+     "calls": 1,
+     "input": 2,
+     "output": 30,
+     "source": "sub: worker 2"
+    }
+   ],
+   "tags": [
+    "v0.1"
+   ]
+  },
+  "beta": {
+   "events": [
+    {
+     "actor": "git",
+     "kind": "commit",
+     "text": "9f20ecb chore: start",
+     "ts": "2026-01-02T08:00:00Z"
+    },
+    {
+     "actor": "你",
+     "kind": "directive",
+     "text": "Do the same task the other way.",
+     "ts": "2026-01-02T09:00:00.000Z"
+    },
+    {
+     "actor": "主 agent",
+     "kind": "judgement",
+     "text": "We use a map rather than a slice.",
+     "ts": "2026-01-02T09:00:01.000Z"
+    },
+    {
+     "actor": "git",
+     "kind": "commit",
+     "text": "6faa67d feat: other way",
+     "ts": "2026-01-02T09:00:30Z"
+    }
+   ],
+   "rows": [
+    {
+     "cache_read": 0,
+     "cache_write": 1000,
+     "input": 20,
+     "output": 80,
+     "source": "main",
+     "ts": "2026-01-02T09:00:01.000Z"
+    }
+   ],
+   "sources": [
+    {
+     "cache_read": 0,
+     "cache_write": 1000,
+     "calls": 1,
+     "input": 20,
+     "output": 80,
+     "source": "main"
+    }
+   ],
+   "tags": []
+  }
+ },
+ "weights": {
+  "cache_read": 0.1,
+  "cache_write": 1.25,
+  "input": 1.0,
+  "output": 5.0
+ }
+}

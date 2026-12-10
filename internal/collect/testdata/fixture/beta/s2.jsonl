@@ -1,0 +1,2 @@
+{"type":"user","timestamp":"2026-01-02T09:00:00.000Z","message":{"role":"user","content":"Do the same task the other way."}}
+{"type":"assistant","timestamp":"2026-01-02T09:00:01.000Z","message":{"id":"m1","role":"assistant","usage":{"input_tokens":20,"cache_creation_input_tokens":1000,"cache_read_input_tokens":0,"output_tokens":80},"content":[{"type":"text","text":"We use a map rather than a slice."}]}}

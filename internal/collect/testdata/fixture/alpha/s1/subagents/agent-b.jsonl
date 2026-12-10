@@ -1,0 +1,2 @@
+{"type":"user","timestamp":"2026-01-01T10:00:30.000Z","message":{"role":"user","content":"General cleanup with no ticket."}}
+{"type":"assistant","timestamp":"2026-01-01T10:00:31.000Z","message":{"id":"b1","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":30},"content":[{"type":"text","text":"All tidy."}]}}
