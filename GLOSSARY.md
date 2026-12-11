@@ -35,9 +35,19 @@ How far a Project's total exceeds the Baseline's in the current Metric, as both 
 _Avoid_: Delta, overhead
 
 **Burn rate**:
-A Project's usage per minute in the current Metric over the last five minutes; a Project with no calls in that window is idle.
+A Project's usage per minute in the current Metric over five minutes: the last five minutes of the clock while the time point follows new data, or the five minutes of the Project's Elapsed time before the time point once it has been moved back. A Project with no calls in that window is idle.
 _Avoid_: Speed, throughput
 
 **Elapsed time**:
 Time since a Project's first API call. Projects are lined up by Elapsed time, not by the clock, so efforts started at different times can be compared moment by moment; earlier events have a negative Elapsed time.
 _Avoid_: Run time, offset
+
+## Progress
+
+**Milestone**:
+A stage that the Projects mark with git tags of the same name after the last `/` (`matt/cr-3` and `poteto/cr-3` are Milestone `cr-3`). A Project reaches it at the commit time of the commit its tag points to, read as Elapsed time.
+_Avoid_: Checkpoint, stage, tag (for the matched set)
+
+**Context size**:
+The tokens sent to the model in one API call: input plus cache read plus cache write. It grows as a Session goes on and drops after a compaction or `/clear`.
+_Avoid_: Context length, window, prompt size

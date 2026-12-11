@@ -396,15 +396,6 @@ func TestNegativeAxisLabelsAreAbbreviated(t *testing.T) {
 	}
 }
 
-func TestSingleProjectHasNoDifferencesOnTheChartBorder(t *testing.T) {
-	snap := fixedSnapshot()
-	snap.Order = []string{"alpha"}
-
-	if r := lineWith(t, screen(showing(snap, refreshedAt)), "2 走勢"); !strings.Contains(r, "alpha 5.0k") || strings.Contains(r, "alpha +") || strings.Contains(r, "基準") {
-		t.Fatalf("a single Project should read its own total 5.0k, not a difference: %q", r)
-	}
-}
-
 func TestProjectWithoutCallsIsNotTheBaseline(t *testing.T) {
 	snap := fixedSnapshot()
 	snap.Order = []string{"alpha", "beta", "gamma"}
@@ -1008,5 +999,229 @@ func TestHidingAKindDoesNotRescaleTheHeatmap(t *testing.T) {
 		if got := diamonds(progressLine(t, s, "alpha")); !slices.Contains(got, 10) {
 			t.Fatalf("cr-3 at +1:40:00 should stay in cell 10 with commits hidden, got ◆ at %v", got)
 		}
+	}
+}
+
+// singleSnapshot is fixedSnapshot with alpha alone.
+func singleSnapshot() collect.Snapshot {
+	snap := fixedSnapshot()
+	snap.Order = []string{"alpha"}
+	return snap
+}
+
+func TestSingleProjectGapPanelShowsEveryMetricAndTheBurnRate(t *testing.T) {
+	// alpha: weighted 4966, cache read 7000, cache write 2000, output 350, input 16;
+	// at 10:00:20 every call is in the window, 4966 ÷ 5 = 993 a minute.
+	r := lineWith(t, screen(showing(singleSnapshot(), refreshedAt)), "│ alpha")
+	if !regexp.MustCompile(`alpha +加權 +5\.0k +讀取快取 +7\.0k +寫入快取 +2\.0k +輸出 +350 +輸入 +16 +993/分`).MatchString(r) {
+		t.Fatalf("alpha's Gap row should list all five Metric totals in m order, then the Burn rate: %q", r)
+	}
+}
+
+func TestSingleProjectGapPanelEmphasisesTheCurrentMetric(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+
+	gapRow := func(m tea.Model) string {
+		for _, line := range strings.Split(m.View(), "\n") {
+			if strings.Contains(ansi.Strip(line), "│ alpha") {
+				return line
+			}
+		}
+		t.Fatal("no Gap row")
+		return ""
+	}
+	boldNum := func(r, n string) bool { return regexp.MustCompile(`\x1b\[1m *` + regexp.QuoteMeta(n)).MatchString(r) }
+	if r := gapRow(showing(singleSnapshot(), refreshedAt)); !boldNum(r, "5.0k") || boldNum(r, "7.0k") {
+		t.Fatalf("weighted 5.0k should be bold, cache read 7.0k not: %q", r)
+	}
+	if r := gapRow(send(showing(singleSnapshot(), refreshedAt), key("m"))); !boldNum(r, "7.0k") || boldNum(r, "5.0k") {
+		t.Fatalf("after m cache read 7.0k should be bold, weighted 5.0k not: %q", r)
+	}
+}
+
+// contextSnapshot is alpha alone with Context sizes (input + cache read + cache write)
+// worked out by hand: main 1000 at +0:00, a subagent's 50000 at +0:10, main 5000 at
+// +0:20, then main 200 at +0:30 after a /clear.
+func contextSnapshot() collect.Snapshot {
+	snap := singleSnapshot()
+	alpha := snap.Projects["alpha"]
+	alpha.Rows = []collect.Row{
+		row("2026-01-01T10:00:00Z", collect.Usage{Input: 100, CacheRead: 900, Output: 7}),
+		{TS: "2026-01-01T10:00:10Z", Source: "sub: a", Usage: collect.Usage{Input: 50000}},
+		row("2026-01-01T10:00:20Z", collect.Usage{Input: 10, CacheRead: 1990, CacheWrite: 3000, Output: 9}),
+		row("2026-01-01T10:00:30Z", collect.Usage{Input: 200}),
+	}
+	alpha.Events, alpha.Tags = nil, nil
+	snap.Projects["alpha"] = alpha
+	return snap
+}
+
+func TestSingleProjectChartReadsTheContextSizeAtTheTimePoint(t *testing.T) {
+	m := showing(contextSnapshot(), refreshedAt)
+	border := func(m tea.Model) string { return ansi.Cut(lineWith(t, screen(m), "2 Context"), 0, 45) }
+
+	if r := border(m); !strings.HasPrefix(r, "╭") || !regexp.MustCompile(`\+0:30 +200 `).MatchString(r) || strings.Contains(r, "加權") {
+		t.Fatalf("the border should read +0:30 and the /clear's drop to 200, naming no Metric: %q", r)
+	}
+	if r := border(send(m, key("left"))); !regexp.MustCompile(`\+0:20 +5\.0k `).MatchString(r) {
+		t.Fatalf("← should read the previous main call's 5.0k at +0:20: %q", r)
+	}
+	if r := border(send(m, key("left"), key("left"))); !regexp.MustCompile(`\+0:10 +1\.0k `).MatchString(r) {
+		t.Fatalf("at the subagent's +0:10 the readout should stay at main's 1.0k: %q", r)
+	}
+	if r := border(send(m, key("left"), key("m"))); !regexp.MustCompile(`\+0:20 +5\.0k `).MatchString(r) {
+		t.Fatalf("m should not change the Context size readout: %q", r)
+	}
+}
+
+// sourcesOverTime is alpha alone with main and six subagents each calling once, a
+// minute apart from 10:00, weighted output × 5: main 400, sub: a 200, sub: b 150,
+// sub: c 100, sub: d 80, sub: e 40, sub: f 30. Milestone cr-1 is reached at +3:00.
+func sourcesOverTime() collect.Snapshot {
+	snap := singleSnapshot()
+	alpha := snap.Projects["alpha"]
+	alpha.Rows, alpha.Sources = nil, nil
+	for k, s := range []collect.SourceTotal{source("main", 400), source("sub: a", 200), source("sub: b", 150),
+		source("sub: c", 100), source("sub: d", 80), source("sub: e", 40), source("sub: f", 30)} {
+		alpha.Rows = append(alpha.Rows, collect.Row{TS: fmt.Sprintf("2026-01-01T10:%02d:00Z", k), Source: s.Source, Usage: s.Usage})
+		alpha.Sources = append(alpha.Sources, s)
+	}
+	alpha.Events = nil
+	alpha.Tags = []collect.Tag{{Name: "a/cr-1", TS: "2026-01-01T10:03:00Z"}}
+	snap.Projects["alpha"] = alpha
+	return snap
+}
+
+// sourceCells is a single-Project heatmap row's cells: what follows "│ ", the 6-wide label and a space.
+// It cuts by display width, since 里程碑 and 其他 are wide.
+func sourceCells(row string) []rune { return []rune(ansi.Cut(row, 2+6+1, ansi.StringWidth(row))) }
+
+func TestSingleProjectHeatmapHasARowPerSourceUnderAMilestoneRow(t *testing.T) {
+	// The panel fits 14 one-minute cells, so each call sits in the cell of its minute.
+	s := screen(showing(sourcesOverTime(), refreshedAt))
+	lines := progressLines(s)
+
+	order := []string{"里程碑", "main", "a ", "b ", "c ", "d ", "其他"}
+	first := -1
+	for i, line := range lines {
+		if strings.Contains(line, "│ "+order[0]) {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		t.Fatalf("no Milestone row in the heatmap:\n%s", strings.Join(lines, "\n"))
+	}
+	for k, label := range order {
+		if !strings.HasPrefix(strings.TrimSpace(lines[first+k]), "│ "+label) {
+			t.Fatalf("heatmap row %d should be %q:\n%s", k, label, strings.Join(lines, "\n"))
+		}
+	}
+	if strings.Contains(strings.Join(lines, "\n"), "│ e ") || strings.Contains(strings.Join(lines, "\n"), "│ f ") {
+		t.Fatalf("sub: e and sub: f should fold into 其他:\n%s", strings.Join(lines, "\n"))
+	}
+
+	row := func(k int) []rune { return sourceCells(lines[first+k]) }
+	if got := row(0); got[3] != '◆' || strings.ContainsAny(string(got), "░▒▓█") {
+		t.Fatalf("the Milestone row should hold only cr-1's ◆ in cell 3: %q", string(got))
+	}
+	if got := row(1); got[0] != '█' || strings.ContainsRune(string(got), '◆') {
+		t.Fatalf("main's 400 is the largest cell and carries no ◆: %q", string(got))
+	}
+	// Shared scale: sub: a's 200 of 400 is the second shade, not full.
+	if got := row(2); got[1] != '▒' {
+		t.Fatalf("sub: a's 200 against main's 400 should be ▒ in cell 1: %q", string(got))
+	}
+	if got := row(6); got[5] != '░' || got[6] != '░' || strings.TrimSpace(string(got[:5])) != "" {
+		t.Fatalf("其他 should shade sub: e's cell 5 and sub: f's cell 6 only: %q", string(got))
+	}
+}
+
+func TestTwoProjectsKeepTheComparisonPanels(t *testing.T) {
+	snap := sourcesOverTime()
+	snap.Order = []string{"alpha", "beta"}
+	snap.Projects["beta"] = fixedSnapshot().Projects["beta"]
+	s := screen(showing(snap, refreshedAt))
+
+	for _, want := range []string{"2 走勢 · 加權", "基準"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("two Projects should be compared, missing %q:\n%s", want, s)
+		}
+	}
+	for _, gone := range []string{"2 Context", "里程碑", "讀取快取 "} {
+		if strings.Contains(s, gone) {
+			t.Fatalf("two Projects should not show the single-Project %q:\n%s", gone, s)
+		}
+	}
+	if r := progressLine(t, s, "beta"); !strings.HasPrefix(strings.TrimSpace(r), "│ beta") {
+		t.Fatalf("the heatmap should have a row per Project: %q", r)
+	}
+}
+
+func TestSingleProjectFitsTheSmallestTerminal(t *testing.T) {
+	snap := sourcesOverTime()
+	long := strings.Repeat("very-long-project-name-", 6)
+	alpha := snap.Projects["alpha"]
+	alpha.Sources = append(append([]collect.SourceTotal{}, alpha.Sources...), source("sub: a-very-long-subagent-name", 10))
+	for i := range 20 {
+		alpha.Tags = append(alpha.Tags, collect.Tag{Name: fmt.Sprintf("a/a-very-long-milestone-name-%02d", i), TS: "2026-01-01T10:04:00Z"})
+	}
+	snap.Order = []string{long}
+	snap.Projects = map[string]collect.ProjectData{long: alpha}
+
+	for _, m := range []tea.Model{showing(snap, refreshedAt), send(showing(snap, refreshedAt), key("m"), key("m"))} {
+		s := screen(m)
+		lines := strings.Split(s, "\n")
+		for _, line := range lines {
+			if w := ansi.StringWidth(line); w > 100 {
+				t.Fatalf("line is %d columns wide, the terminal cuts it at 100: %q", w, line)
+			}
+		}
+		if len(lines) > 30 {
+			t.Fatalf("view is %d lines, taller than the 30-line terminal:\n%s", len(lines), s)
+		}
+		for _, want := range []string{"輸入", "/分", "2 Context", "里程碑", "每格", "不是帳單"} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("%q should be visible at 100×30:\n%s", want, s)
+			}
+		}
+	}
+}
+
+func TestSingleProjectHeatmapTellsSubagentsApart(t *testing.T) {
+	// The Collector names subagents "sub: worker N" or "sub: ticket N", which share
+	// their first six columns.
+	snap := sourcesOverTime()
+	alpha := snap.Projects["alpha"]
+	names := map[string]string{"sub: a": "sub: ticket 12", "sub: b": "sub: worker 3", "sub: c": "sub: worker 4"}
+	alpha.Rows = append([]collect.Row{}, alpha.Rows...)
+	alpha.Sources = append([]collect.SourceTotal{}, alpha.Sources...)
+	for k := range alpha.Rows {
+		if n, ok := names[alpha.Rows[k].Source]; ok {
+			alpha.Rows[k].Source, alpha.Sources[k].Source = n, n
+		}
+	}
+	snap.Projects["alpha"] = alpha
+
+	lines := strings.Join(progressLines(screen(showing(snap, refreshedAt))), "\n")
+	for _, label := range []string{"│ ticket 12", "│ worker 3", "│ worker 4"} {
+		if !strings.Contains(lines, label) {
+			t.Fatalf("the heatmap should label %q in full:\n%s", label, lines)
+		}
+	}
+}
+
+func TestSingleProjectWithoutCallsSaysSo(t *testing.T) {
+	snap := singleSnapshot()
+	snap.Projects["alpha"] = collect.ProjectData{}
+	s := screen(showing(snap, refreshedAt))
+
+	if r := lineWith(t, s, "│ alpha"); !strings.Contains(r, "還沒有資料 │") {
+		t.Fatalf("the Gap row should end saying there is no data yet, uncut: %q", r)
+	}
+	if r := lineWith(t, s, "2 Context"); !strings.HasPrefix(r, "╭") {
+		t.Fatalf("the chart should still be titled 2 Context: %q", r)
 	}
 }
