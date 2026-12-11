@@ -478,26 +478,91 @@ func sourceLabel(r sourceRow) string {
 const milestoneLabel = "里程碑"
 
 // progressPanel is a heatmap of usage over Elapsed time with Milestones marked,
-// above the Leg table. Projects are
-// compared on a grid, a block of four rows each; one Project alone gets a
-// Milestone row above a row per Source, a cell per column.
+// above the Leg table. Projects are compared on a grid, a block of four rows
+// each; one Project alone gets a Milestone row above a row per Source, a cell
+// per column.
 func (m Model) progressPanel(w, h int) string {
 	ms := m.milestones()
-	var body []string
-	var step time.Duration
-	if m.bySource() {
-		body, step = m.sourceHeatmap(w-4, ms)
-	} else {
-		body, step = m.projectGrid(w-4, ms)
-	}
-
+	body, step := m.heatmap(w-4, ms)
 	table := m.legTable(ms)
 	body = append(body, table[:min(len(table), max(0, h-2-len(body)))]...)
 	return panel(w, h, "3 進度 · "+metrics[m.metric].label, "", muted.Render("每格 "+cellLabel(step)), body)
 }
 
+// heatmap is the Progress panel's heatmap and its axis at inner width, and its cell length.
+func (m Model) heatmap(inner int, ms []milestone) ([]string, time.Duration) {
+	if m.single() && m.calls(0) != nil {
+		return m.sourceHeatmap(inner, ms)
+	}
+	return m.projectGrid(inner, ms)
+}
+
+// progressHeight is what the Progress panel needs: its borders, the heatmap and
+// its axis, and two rows of the table under it.
+func (m Model) progressHeight() int {
+	body, _ := m.heatmap(m.progressWidth()-4, m.milestones())
+	return 2 + len(body) + 2
+}
+
 // pointRow heads the Leg table: the Leg each Project has under way at the time point.
 const pointRow = "→ 時間點"
+
+// legs is every Project's Leg usage in the current Metric.
+type legs struct {
+	called   []bool      // by Project: whether it has calls, and so any Legs
+	shared   []bool      // by Milestone: whether it ends a Leg
+	usage    [][]float64 // by Milestone, then Project: the Leg it ended
+	underway []float64   // by Project: since its last shared Milestone at or before the time point
+	top      float64     // the largest of them, the top of the shading scale
+}
+
+// legsOf cuts each Project's calls at the shared Milestones in ms: those every
+// Project with calls reached, judged over all the data so rows don't come and go
+// while the time point moves.
+func (m Model) legsOf(ms []milestone) legs {
+	metric := metrics[m.metric].key
+	n := len(m.snap.Order)
+	calls := make([][]call, n)
+	l := legs{called: make([]bool, n), shared: make([]bool, len(ms)), usage: make([][]float64, len(ms)), underway: make([]float64, n)}
+	for i := range n {
+		calls[i] = m.calls(i)
+		l.called[i] = calls[i] != nil
+	}
+	var ends []int
+	for k, x := range ms {
+		l.usage[k] = make([]float64, n)
+		l.shared[k] = true
+		for i := range n {
+			if l.called[i] && !x.seen[i] {
+				l.shared[k] = false
+			}
+		}
+		if l.shared[k] {
+			ends = append(ends, k)
+		}
+	}
+	for i := range n {
+		if !l.called[i] {
+			continue
+		}
+		// Cut in this Project's own order of reaching them, so no Leg is negative.
+		// A Milestone before the first call cuts nothing: no call is at or before it.
+		order := slices.Clone(ends)
+		sort.SliceStable(order, func(a, b int) bool { return ms[order[a]].at[i] < ms[order[b]].at[i] })
+		spent, since := 0.0, 0.0
+		for _, k := range order {
+			reached := upTo(calls[i], metric, ms[k].at[i])
+			l.usage[k][i], spent = reached-spent, reached
+			if ms[k].at[i] <= m.point {
+				since = reached
+			}
+			l.top = math.Max(l.top, l.usage[k][i])
+		}
+		l.underway[i] = upTo(calls[i], metric, m.point) - since
+		l.top = math.Max(l.top, l.underway[i])
+	}
+	return l
+}
 
 // legTable is the pointRow, then a row per Milestone newest first: each Project's
 // Elapsed time at it and, for a shared Milestone, the usage of the Leg it ended,
@@ -505,75 +570,28 @@ const pointRow = "→ 時間點"
 // time point; a Leg's usage is always the whole Leg, so rows keep their values
 // while the time point moves.
 func (m Model) legTable(ms []milestone) []string {
-	metric := metrics[m.metric].key
-	n := len(m.snap.Order)
-	calls := make([][]call, n)
-	for i := range n {
-		calls[i] = m.calls(i)
-	}
-	// Shared over all the data, not at the time point, so rows don't come and go while stepping.
-	shared := make([]bool, len(ms))
-	for k, x := range ms {
-		shared[k] = true
-		for i := range n {
-			if calls[i] != nil && !x.seen[i] {
-				shared[k] = false
-			}
-		}
-	}
-
-	legs := make([][]float64, len(ms))
-	for k := range legs {
-		legs[k] = make([]float64, n)
-	}
-	underway := make([]float64, n)
-	top := 0.0
-	for i := range n {
-		if calls[i] == nil {
-			continue
-		}
-		// Cut in this Project's own order of reaching them, so no Leg is negative.
-		var ends []int
-		for k := range ms {
-			if shared[k] {
-				ends = append(ends, k)
-			}
-		}
-		sort.SliceStable(ends, func(a, b int) bool { return ms[ends[a]].at[i] < ms[ends[b]].at[i] })
-		// A Milestone before the first call cuts nothing: no call is at or before it.
-		spent, since := 0.0, 0.0
-		for _, k := range ends {
-			u := upTo(calls[i], metric, ms[k].at[i])
-			legs[k][i], spent = u-spent, u
-			if ms[k].at[i] <= m.point {
-				since = u
-			}
-			top = math.Max(top, legs[k][i])
-		}
-		underway[i] = upTo(calls[i], metric, m.point) - since
-		top = math.Max(top, underway[i])
-	}
-	usage := func(v float64) string { return shade(v, top) + human(v) }
+	l := m.legsOf(ms)
+	usage := func(v float64) string { return shade(v, l.top) + human(v) }
 
 	line := pointRow
-	for i := range n {
-		if calls[i] == nil {
-			line += " —"
+	for i, called := range l.called {
+		if called {
+			line += " " + m.color(i).Render(usage(l.underway[i]))
 		} else {
-			line += " " + m.color(i).Render(usage(underway[i]))
+			line += " —"
 		}
 	}
 	out := []string{line}
 	for k, x := range ms {
 		line := x.name
-		for i := range n {
-			if !x.seen[i] {
+		for i, seen := range x.seen {
+			if !seen {
 				line += " —"
 				continue
 			}
 			entry := elapsed(x.at[i])
-			if shared[k] {
-				entry += " " + usage(legs[k][i])
+			if l.shared[k] {
+				entry += " " + usage(l.usage[k][i])
 			}
 			style := m.color(i)
 			if x.at[i] > m.point {
@@ -586,9 +604,6 @@ func (m Model) legTable(ms []milestone) []string {
 	return out
 }
 
-// bySource is whether the heatmap has a row per Source: one Project with calls.
-func (m Model) bySource() bool { return m.single() && m.calls(0) != nil }
-
 // heatSpan is the Elapsed time the heatmap covers from 0: every call and event,
 // shown or not, so hiding a kind never rescales the grid.
 func (m Model) heatSpan() time.Duration {
@@ -599,9 +614,13 @@ func (m Model) heatSpan() time.Duration {
 	return span
 }
 
-// cellOf places Elapsed time e in one of n cells of length step.
-func cellOf(step time.Duration, n int) func(time.Duration) (int, bool) {
-	return func(e time.Duration) (int, bool) {
+// fitCells fits the heatmap's span into at most capacity cells: the cell length,
+// how many cells it takes, and the cell an Elapsed time falls in.
+func (m Model) fitCells(capacity int) (time.Duration, int, func(time.Duration) (int, bool)) {
+	span := m.heatSpan()
+	step := cellLength(span, max(1, capacity))
+	n := int(span/step) + 1
+	return step, n, func(e time.Duration) (int, bool) {
 		if e < 0 || int(e/step) >= n {
 			return 0, false
 		}
@@ -609,40 +628,35 @@ func cellOf(step time.Duration, n int) func(time.Duration) (int, bool) {
 	}
 }
 
-// heatTop is the largest cell in any row, the top of the shared shading scale.
-func heatTop(rows []heatRow) float64 {
+// cellPainter draws cell k of a row, shaded on the scale every one of rows shares:
+// a ◆ where a Milestone was reached, highlighted when it holds the time point and
+// dimmed when it starts after it.
+func (m Model) cellPainter(rows []heatRow, step time.Duration) func(heatRow, int) string {
 	top := 0.0
 	for _, r := range rows {
 		for _, v := range r.values {
 			top = math.Max(top, v)
 		}
 	}
-	return top
-}
-
-// pointCell is the time point's cell, or -1 before Elapsed time 0, so every cell is after it.
-func (m Model) pointCell(step time.Duration) int {
-	if m.point < 0 {
-		return -1
+	// Before Elapsed time 0 every cell is after the time point.
+	at := -1
+	if m.point >= 0 {
+		at = int(m.point / step)
 	}
-	return int(m.point / step)
-}
-
-// heatCell draws cell k of r: a ◆ where a Milestone was reached, else its shade;
-// highlighted when it holds the time point and dimmed when it starts after it.
-func heatCell(r heatRow, k int, top float64, at int) string {
-	c := shade(r.values[k], top)
-	if r.marks[k] {
-		c = "◆"
+	return func(r heatRow, k int) string {
+		c := shade(r.values[k], top)
+		if r.marks[k] {
+			c = "◆"
+		}
+		style := r.style
+		if k > at {
+			style = muted
+		}
+		if k == at {
+			style = style.Background(cursor.GetBackground())
+		}
+		return style.Render(c)
 	}
-	style := r.style
-	if k > at {
-		style = muted
-	}
-	if k == at {
-		style = style.Background(cursor.GetBackground())
-	}
-	return style.Render(c)
 }
 
 // axisLine is the Elapsed time from under the first of w columns to under the last.
@@ -654,6 +668,9 @@ func axisLine(indent, w int, first, last string) string {
 	return strings.Repeat(" ", indent) + muted.Render(axis)
 }
 
+// gridRows is the cells in each column of the comparison grid.
+const gridRows = 4
+
 // projectGrid is a contribution graph per Project: each column a stretch of four
 // cells read top to bottom, columns left to right, one block of four rows per Project.
 func (m Model) projectGrid(inner int, ms []milestone) ([]string, time.Duration) {
@@ -661,12 +678,10 @@ func (m Model) projectGrid(inner int, ms []milestone) ([]string, time.Duration) 
 	for i := range m.snap.Order {
 		labelW = max(labelW, min(6, ansi.StringWidth(m.name(i))))
 	}
-	span := m.heatSpan()
-	step := cellLength(span, gridRows*max(1, inner-labelW-1))
-	n := int(span/step) + 1
+	step, n, cell := m.fitCells(gridRows * (inner - labelW - 1))
 	cols := (n + gridRows - 1) / gridRows
-	rows := m.projectHeatRows(metrics[m.metric].key, n, cellOf(step, n), ms)
-	top, at := heatTop(rows), m.pointCell(step)
+	rows := m.projectHeatRows(metrics[m.metric].key, n, cell, ms)
+	paint := m.cellPainter(rows, step)
 
 	var body []string
 	for _, r := range rows {
@@ -679,7 +694,7 @@ func (m Model) projectGrid(inner int, ms []milestone) ([]string, time.Duration) 
 			var b strings.Builder
 			for x := range cols {
 				if k := x*gridRows + y; k < n {
-					b.WriteString(heatCell(r, k, top, at))
+					b.WriteString(paint(r, k))
 				}
 			}
 			if y > 0 {
@@ -692,51 +707,27 @@ func (m Model) projectGrid(inner int, ms []milestone) ([]string, time.Duration) 
 	return body, step
 }
 
-// gridRows is the cells in each column of the comparison grid.
-const gridRows = 4
-
 // sourceHeatmap is the one Project's Milestone row above a row per Source, a cell per column.
 func (m Model) sourceHeatmap(inner int, ms []milestone) ([]string, time.Duration) {
 	metric := metrics[m.metric].key
-	sources := sourceRows(m.snap.Projects[m.snap.Order[0]].Sources, metric)
 	labelW := ansi.StringWidth(milestoneLabel)
-	for _, r := range sources {
+	for _, r := range sourceRows(m.snap.Projects[m.snap.Order[0]].Sources, metric) {
 		labelW = max(labelW, min(maxSourceLabelW, ansi.StringWidth(sourceLabel(r))))
 	}
-	span := m.heatSpan()
-	step := cellLength(span, max(1, inner-labelW-1))
-	n := int(span/step) + 1
-	rows := m.sourceHeatRows(metric, n, cellOf(step, n), ms)
-	top, at := heatTop(rows), m.pointCell(step)
+	step, n, cell := m.fitCells(inner - labelW - 1)
+	rows := m.sourceHeatRows(metric, n, cell, ms)
+	paint := m.cellPainter(rows, step)
 
 	var body []string
 	for _, r := range rows {
 		var b strings.Builder
 		for k := range n {
-			b.WriteString(heatCell(r, k, top, at))
+			b.WriteString(paint(r, k))
 		}
 		body = append(body, r.style.Bold(true).Render(pad(r.label, labelW, false))+" "+b.String())
 	}
-	body = append(body, axisLine(labelW+1, n, elapsed(0), elapsed(span)))
+	body = append(body, axisLine(labelW+1, n, elapsed(0), elapsed(m.heatSpan())))
 	return body, step
-}
-
-// progressHeight is what the Progress panel needs: its borders, the heatmap and
-// its axis, and two rows of the table under it.
-func (m Model) progressHeight() int {
-	rows := 0
-	if m.bySource() {
-		rows = 1 + len(sourceRows(m.snap.Projects[m.snap.Order[0]].Sources, metrics[m.metric].key))
-	} else {
-		for i := range m.snap.Order {
-			if m.calls(i) == nil {
-				rows++
-			} else {
-				rows += gridRows
-			}
-		}
-	}
-	return 2 + rows + 1 + 2
 }
 
 // projectHeatRows is a row per Project with its usage and its Milestones in the same cells.

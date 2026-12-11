@@ -882,14 +882,14 @@ func TestCellLengthFitsElapsedTimeIntoThePanel(t *testing.T) {
 // styledText is a style sequence followed by the visible text it applies to.
 var styledText = regexp.MustCompile(`\x1b\[[0-9;]*m[^\x1b]+`)
 
-// rawCell is cell k of the named Project's grid block beside a 5-wide label, with
-// the style it is drawn in; ansi.Cut keeps the empty style runs around it too.
-func rawCell(t *testing.T, m tea.Model, name string, k int) string {
+// rawCell is cell k of the named Project's grid block beside a labelW-wide label,
+// with the style it is drawn in; ansi.Cut keeps the empty style runs around it too.
+func rawCell(t *testing.T, m tea.Model, name string, labelW, k int) string {
 	t.Helper()
 	lines := strings.Split(m.View(), "\n")
 	for i, line := range lines {
 		if strings.Contains(ansi.Strip(ansi.Cut(line, progressFrom, progressTo)), "│ "+name+" ") {
-			at := progressFrom + 2 + 5 + 1 + k/4
+			at := progressFrom + 2 + labelW + 1 + k/4
 			return styledText.FindString(ansi.Cut(lines[i+k%4], at, at+1))
 		}
 	}
@@ -905,22 +905,22 @@ func TestTimePointHighlightsItsCellAndDimsWhatComesAfter(t *testing.T) {
 
 	// At the newest stop, +58:00, cr-2's ◆ in cell 58 holds the time point.
 	m := showing(progressSnapshot(), refreshedAt)
-	if c := rawCell(t, m, "alpha", 58); !strings.Contains(c, "◆") || !strings.Contains(c, highlight) || !strings.Contains(c, alphaColour) {
+	if c := rawCell(t, m, "alpha", 5, 58); !strings.Contains(c, "◆") || !strings.Contains(c, highlight) || !strings.Contains(c, alphaColour) {
 		t.Fatalf("cell 58 should be alpha's highlighted cr-2 ◆: %q", c)
 	}
 
 	// ← moves to +24:00, cell 24: cr-1 there is highlighted, cr-2 is now ahead and dimmed.
 	m = send(m, key("left"))
-	if c := rawCell(t, m, "alpha", 24); !strings.Contains(c, "◆") || !strings.Contains(c, highlight) || !strings.Contains(c, alphaColour) {
+	if c := rawCell(t, m, "alpha", 5, 24); !strings.Contains(c, "◆") || !strings.Contains(c, highlight) || !strings.Contains(c, alphaColour) {
 		t.Fatalf("cell 24 should be alpha's highlighted cr-1 ◆: %q", c)
 	}
-	if c := rawCell(t, m, "alpha", 58); !strings.Contains(c, "◆") || !strings.Contains(c, dim) || strings.Contains(c, highlight) {
+	if c := rawCell(t, m, "alpha", 5, 58); !strings.Contains(c, "◆") || !strings.Contains(c, dim) || strings.Contains(c, highlight) {
 		t.Fatalf("cr-2 after the time point should be dimmed and no longer highlighted: %q", c)
 	}
-	if c := rawCell(t, m, "beta", 24); !strings.Contains(c, highlight) {
+	if c := rawCell(t, m, "beta", 5, 24); !strings.Contains(c, highlight) {
 		t.Fatalf("the time point's cell should be highlighted in every block: %q", c)
 	}
-	if c := rawCell(t, m, "alpha", 25); !strings.Contains(c, dim) {
+	if c := rawCell(t, m, "alpha", 5, 25); !strings.Contains(c, dim) {
 		t.Fatalf("the cell after the time point, the next row down, should be dimmed: %q", c)
 	}
 }
