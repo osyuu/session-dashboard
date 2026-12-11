@@ -369,13 +369,15 @@ type layout struct{ gap, middle, bottom int }
 func (m Model) layout() layout {
 	gap := len(m.snap.Order) + 2
 	rest := m.height - 1 - gap // the header line
-	return layout{gap: gap, middle: rest / 2, bottom: rest - rest/2}
+	// The timeline keeps its borders and a row, so the screen never grows past the terminal.
+	middle := min(max(rest/2, m.progressHeight()), rest-3)
+	return layout{gap: gap, middle: middle, bottom: rest - middle}
 }
 
 // chartWidth and progressWidth are the chart's and Progress panel's shares of
 // the middle row; Sources take the rest.
-func (m Model) chartWidth() int    { return m.width * 45 / 100 }
-func (m Model) progressWidth() int { return m.width * 25 / 100 }
+func (m Model) chartWidth() int    { return m.width * 40 / 100 }
+func (m Model) progressWidth() int { return m.width * 30 / 100 }
 
 func (m Model) sourcesPanel(w, h int) string {
 	metric := metrics[m.metric].key
@@ -476,84 +478,18 @@ func sourceLabel(r sourceRow) string {
 const milestoneLabel = "里程碑"
 
 // progressPanel is a heatmap of usage over Elapsed time with Milestones marked,
-// above a legend of when each Project reached each Milestone. It has a row per
-// Project, or with one Project a Milestone row above a row per Source.
+// above a legend of when each Project reached each Milestone. Projects are
+// compared on a grid, a block of four rows each; one Project alone gets a
+// Milestone row above a row per Source, a cell per column.
 func (m Model) progressPanel(w, h int) string {
-	metric := metrics[m.metric].key
-	inner := w - 4
-	labelW := 1
-	for i := range m.snap.Order {
-		labelW = max(labelW, min(6, ansi.StringWidth(m.name(i))))
-	}
-	bySource := m.single() && m.calls(0) != nil
-	if bySource {
-		labelW = ansi.StringWidth(milestoneLabel)
-		for _, r := range sourceRows(m.snap.Projects[m.snap.Order[0]].Sources, metric) {
-			labelW = max(labelW, min(maxSourceLabelW, ansi.StringWidth(sourceLabel(r))))
-		}
-	}
-	// Every call and event, shown or not, so hiding a kind never rescales the grid.
-	span := time.Duration(0)
-	for _, e := range append(m.callStops(), m.eventTimes(false)...) {
-		span = max(span, e)
-	}
-	step := cellLength(span, max(1, inner-labelW-1))
-	n := int(span/step) + 1
-	cell := func(e time.Duration) (int, bool) {
-		if e < 0 || int(e/step) >= n {
-			return 0, false
-		}
-		return int(e / step), true
-	}
-
 	ms := m.milestones()
-	var rows []heatRow
-	if bySource {
-		rows = m.sourceHeatRows(metric, n, cell, ms)
-	} else {
-		rows = m.projectHeatRows(metric, n, cell, ms)
-	}
-	top := 0.0
-	for _, r := range rows {
-		for _, v := range r.values {
-			top = math.Max(top, v)
-		}
-	}
-	// The time point's cell, or -1 before Elapsed time 0, so every cell is after it.
-	at := -1
-	if m.point >= 0 {
-		at = int(m.point / step)
-	}
-
 	var body []string
-	for _, r := range rows {
-		label := r.style.Bold(true).Render(pad(r.label, labelW, false)) + " "
-		if r.empty {
-			body = append(body, label+muted.Render("還沒有資料"))
-			continue
-		}
-		var b strings.Builder
-		for k := range n {
-			c := shade(r.values[k], top)
-			if r.marks[k] {
-				c = "◆"
-			}
-			style := r.style
-			if k > at {
-				style = muted
-			}
-			if k == at {
-				style = style.Background(cursor.GetBackground())
-			}
-			b.WriteString(style.Render(c))
-		}
-		body = append(body, label+b.String())
+	var step time.Duration
+	if m.bySource() {
+		body, step = m.sourceHeatmap(w-4, ms)
+	} else {
+		body, step = m.projectGrid(w-4, ms)
 	}
-	axis, end := elapsed(0), elapsed(span)
-	if gap := n - ansi.StringWidth(axis) - ansi.StringWidth(end); gap >= 1 {
-		axis += strings.Repeat(" ", gap) + end
-	}
-	body = append(body, strings.Repeat(" ", labelW+1)+muted.Render(axis))
 
 	room := h - 2 - len(body)
 	for _, x := range ms {
@@ -572,6 +508,159 @@ func (m Model) progressPanel(w, h int) string {
 		room--
 	}
 	return panel(w, h, "3 進度 · "+metrics[m.metric].label, "", muted.Render("每格 "+cellLabel(step)), body)
+}
+
+// bySource is whether the heatmap has a row per Source: one Project with calls.
+func (m Model) bySource() bool { return m.single() && m.calls(0) != nil }
+
+// heatSpan is the Elapsed time the heatmap covers from 0: every call and event,
+// shown or not, so hiding a kind never rescales the grid.
+func (m Model) heatSpan() time.Duration {
+	span := time.Duration(0)
+	for _, e := range append(m.callStops(), m.eventTimes(false)...) {
+		span = max(span, e)
+	}
+	return span
+}
+
+// cellOf places Elapsed time e in one of n cells of length step.
+func cellOf(step time.Duration, n int) func(time.Duration) (int, bool) {
+	return func(e time.Duration) (int, bool) {
+		if e < 0 || int(e/step) >= n {
+			return 0, false
+		}
+		return int(e / step), true
+	}
+}
+
+// heatTop is the largest cell in any row, the top of the shared shading scale.
+func heatTop(rows []heatRow) float64 {
+	top := 0.0
+	for _, r := range rows {
+		for _, v := range r.values {
+			top = math.Max(top, v)
+		}
+	}
+	return top
+}
+
+// pointCell is the time point's cell, or -1 before Elapsed time 0, so every cell is after it.
+func (m Model) pointCell(step time.Duration) int {
+	if m.point < 0 {
+		return -1
+	}
+	return int(m.point / step)
+}
+
+// heatCell draws cell k of r: a ◆ where a Milestone was reached, else its shade;
+// highlighted when it holds the time point and dimmed when it starts after it.
+func heatCell(r heatRow, k int, top float64, at int) string {
+	c := shade(r.values[k], top)
+	if r.marks[k] {
+		c = "◆"
+	}
+	style := r.style
+	if k > at {
+		style = muted
+	}
+	if k == at {
+		style = style.Background(cursor.GetBackground())
+	}
+	return style.Render(c)
+}
+
+// axisLine is the Elapsed time from under the first of w columns to under the last.
+func axisLine(indent, w int, first, last string) string {
+	axis := first
+	if gap := w - ansi.StringWidth(first) - ansi.StringWidth(last); gap >= 1 {
+		axis += strings.Repeat(" ", gap) + last
+	}
+	return strings.Repeat(" ", indent) + muted.Render(axis)
+}
+
+// projectGrid is a contribution graph per Project: each column a stretch of four
+// cells read top to bottom, columns left to right, one block of four rows per Project.
+func (m Model) projectGrid(inner int, ms []milestone) ([]string, time.Duration) {
+	labelW := 1
+	for i := range m.snap.Order {
+		labelW = max(labelW, min(6, ansi.StringWidth(m.name(i))))
+	}
+	span := m.heatSpan()
+	step := cellLength(span, gridRows*max(1, inner-labelW-1))
+	n := int(span/step) + 1
+	cols := (n + gridRows - 1) / gridRows
+	rows := m.projectHeatRows(metrics[m.metric].key, n, cellOf(step, n), ms)
+	top, at := heatTop(rows), m.pointCell(step)
+
+	var body []string
+	for _, r := range rows {
+		label := r.style.Bold(true).Render(pad(r.label, labelW, false)) + " "
+		if r.empty {
+			body = append(body, label+muted.Render("還沒有資料"))
+			continue
+		}
+		for y := range gridRows {
+			var b strings.Builder
+			for x := range cols {
+				if k := x*gridRows + y; k < n {
+					b.WriteString(heatCell(r, k, top, at))
+				}
+			}
+			if y > 0 {
+				label = strings.Repeat(" ", labelW+1)
+			}
+			body = append(body, label+b.String())
+		}
+	}
+	body = append(body, axisLine(labelW+1, cols, elapsed(0), elapsed(time.Duration((cols-1)*gridRows)*step)))
+	return body, step
+}
+
+// gridRows is the cells in each column of the comparison grid.
+const gridRows = 4
+
+// sourceHeatmap is the one Project's Milestone row above a row per Source, a cell per column.
+func (m Model) sourceHeatmap(inner int, ms []milestone) ([]string, time.Duration) {
+	metric := metrics[m.metric].key
+	sources := sourceRows(m.snap.Projects[m.snap.Order[0]].Sources, metric)
+	labelW := ansi.StringWidth(milestoneLabel)
+	for _, r := range sources {
+		labelW = max(labelW, min(maxSourceLabelW, ansi.StringWidth(sourceLabel(r))))
+	}
+	span := m.heatSpan()
+	step := cellLength(span, max(1, inner-labelW-1))
+	n := int(span/step) + 1
+	rows := m.sourceHeatRows(metric, n, cellOf(step, n), ms)
+	top, at := heatTop(rows), m.pointCell(step)
+
+	var body []string
+	for _, r := range rows {
+		var b strings.Builder
+		for k := range n {
+			b.WriteString(heatCell(r, k, top, at))
+		}
+		body = append(body, r.style.Bold(true).Render(pad(r.label, labelW, false))+" "+b.String())
+	}
+	body = append(body, axisLine(labelW+1, n, elapsed(0), elapsed(span)))
+	return body, step
+}
+
+// progressHeight is what the Progress panel needs: its borders, the heatmap and
+// its axis, and two rows of the table under it.
+func (m Model) progressHeight() int {
+	rows := 0
+	if m.bySource() {
+		rows = 1 + len(sourceRows(m.snap.Projects[m.snap.Order[0]].Sources, metrics[m.metric].key))
+	} else {
+		for i := range m.snap.Order {
+			if m.calls(i) == nil {
+				rows++
+			} else {
+				rows += gridRows
+			}
+		}
+	}
+	return 2 + rows + 1 + 2
 }
 
 // projectHeatRows is a row per Project with its usage and its Milestones in the same cells.

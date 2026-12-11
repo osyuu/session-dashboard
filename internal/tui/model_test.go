@@ -464,7 +464,7 @@ func TestLayoutFitsTheSmallestTerminal(t *testing.T) {
 		}
 		// Names may be cut short, but every Project keeps its part of the readout.
 		// At 100 columns the chart is too narrow for three readouts, so this reads at 140.
-		if r := lineWith(t, screen(wide(m)), "2 走勢"); !regexp.MustCompile(`  ve\S* \+[0-9.]+k  be\S* 基準  ga\S* \+0 `).MatchString(r) {
+		if r := lineWith(t, screen(wide(m)), "2 走勢"); !regexp.MustCompile(`  v\S* \+[0-9.]+k  b\S* 基準  g\S* \+0 `).MatchString(r) {
 			t.Fatalf("a long name should not push the other Projects off the chart readout: %q", r)
 		}
 		if r := lineWith(t, s, "5 時間線"); !strings.HasPrefix(r, "╭") || !strings.Contains(r, "1●指令") || !strings.Contains(r, "8●commit") {
@@ -848,94 +848,82 @@ func heatCells(row string, labelW int) []rune {
 	return []rune(ansi.Cut(row, 2+labelW+1, ansi.StringWidth(row)))
 }
 
-// cells is a comparison heatmap row's cells, beside a 5-wide Project label.
-func cells(row string) []rune { return heatCells(row, 5) }
-
-func diamonds(row string) []int {
-	var at []int
-	for i, r := range cells(row) {
-		if r == '◆' {
-			at = append(at, i)
-		}
-	}
-	return at
-}
-
 func TestMilestonesAreMarkedInTheCellTheyWereReached(t *testing.T) {
-	// 15 cells fit beside the 5-wide label, so +58:00 takes 5-minute cells:
-	// +24:00 is cell 4, +58:00 cell 11, and beta's +5:00 cell 1.
+	// 20 columns beside the 5-wide label hold 80 cells, so +58:00 takes one-minute
+	// cells: alpha's +24:00 is cell 24, +58:00 cell 58, and beta's +5:00 cell 5.
 	s := screen(showing(progressSnapshot(), refreshedAt))
 
-	if got := diamonds(progressLine(t, s, "alpha")); !slices.Equal(got, []int{4, 11}) {
-		t.Fatalf("alpha should reach cr-1 in cell 4 and cr-2 in cell 11, got ◆ at %v", got)
+	if got := gridDiamonds(block(t, s, "alpha"), 5); !slices.Equal(got, []int{24, 58}) {
+		t.Fatalf("alpha should reach cr-1 in cell 24 and cr-2 in cell 58, got ◆ at %v", got)
 	}
-	if got := diamonds(progressLine(t, s, "beta")); !slices.Equal(got, []int{1}) {
-		t.Fatalf("beta should reach cr-1 in cell 1, got ◆ at %v", got)
-	}
-	if r := progressLine(t, s, "setup"); !strings.Contains(r, "setup -5:00 —") {
-		t.Fatalf("setup, reached before alpha's first call, should be in the legend at -5:00: %q", r)
+	if got := gridDiamonds(block(t, s, "beta"), 5); !slices.Equal(got, []int{5}) {
+		t.Fatalf("beta should reach cr-1 in cell 5, got ◆ at %v", got)
 	}
 }
 
 func TestCellLengthFitsElapsedTimeIntoThePanel(t *testing.T) {
-	// 15 cells: +58:00 fits in 12 five-minute cells but not in 30 two-minute ones.
-	if r := progressLine(t, screen(showing(progressSnapshot(), refreshedAt)), "每格"); !strings.Contains(r, "每格 5 分") {
-		t.Fatalf("+58:00 should take 5-minute cells: %q", r)
+	// 80 cells: +58:00 fits in 59 one-minute cells.
+	if r := progressLine(t, screen(showing(progressSnapshot(), refreshedAt)), "每格"); !strings.Contains(r, "每格 1 分") {
+		t.Fatalf("+58:00 should take one-minute cells: %q", r)
 	}
-	// A call at +3:00:00 needs 13 fifteen-minute cells; ten-minute ones would take 19.
+	// A call at +3:00:00 needs 37 five-minute cells; two-minute ones would take 91.
 	snap := progressSnapshot()
 	beta := snap.Projects["beta"]
 	beta.Rows = append(beta.Rows, row("2026-01-01T14:00:00Z", collect.Usage{Output: 1}))
 	snap.Projects["beta"] = beta
-	if r := progressLine(t, screen(showing(snap, refreshedAt)), "每格"); !strings.Contains(r, "每格 15 分") {
-		t.Fatalf("+3:00:00 should take 15-minute cells: %q", r)
+	if r := progressLine(t, screen(showing(snap, refreshedAt)), "每格"); !strings.Contains(r, "每格 5 分") {
+		t.Fatalf("+3:00:00 should take 5-minute cells: %q", r)
 	}
 }
 
 // styledText is a style sequence followed by the visible text it applies to.
 var styledText = regexp.MustCompile(`\x1b\[[0-9;]*m[^\x1b]+`)
 
-// rawCell is cell k of the heatmap row whose stripped text contains name, with
+// rawCell is cell k of the named Project's grid block beside a 5-wide label, with
 // the style it is drawn in; ansi.Cut keeps the empty style runs around it too.
 func rawCell(t *testing.T, m tea.Model, name string, k int) string {
 	t.Helper()
-	for _, line := range strings.Split(m.View(), "\n") {
-		if strings.Contains(ansi.Strip(ansi.Cut(line, progressFrom, progressTo)), "│ "+name) {
-			at := progressFrom + 2 + 5 + 1 + k
-			return styledText.FindString(ansi.Cut(line, at, at+1))
+	lines := strings.Split(m.View(), "\n")
+	for i, line := range lines {
+		if strings.Contains(ansi.Strip(ansi.Cut(line, progressFrom, progressTo)), "│ "+name+" ") {
+			at := progressFrom + 2 + 5 + 1 + k/4
+			return styledText.FindString(ansi.Cut(lines[i+k%4], at, at+1))
 		}
 	}
-	t.Fatalf("no heatmap row for %s", name)
+	t.Fatalf("no grid block for %s", name)
 	return ""
 }
 
-func TestTimePointHighlightsItsColumnAndDimsWhatComesAfter(t *testing.T) {
+func TestTimePointHighlightsItsCellAndDimsWhatComesAfter(t *testing.T) {
 	prev := lipgloss.ColorProfile()
 	lipgloss.SetColorProfile(termenv.ANSI256)
 	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
 	const highlight, dim, alphaColour = "48;5;238", "38;5;245", "38;5;39"
 
-	// At the newest stop, +58:00, cr-2's ◆ in cell 11 holds the time point.
+	// At the newest stop, +58:00, cr-2's ◆ in cell 58 holds the time point.
 	m := showing(progressSnapshot(), refreshedAt)
-	if c := rawCell(t, m, "alpha", 11); !strings.Contains(c, "◆") || !strings.Contains(c, highlight) || !strings.Contains(c, alphaColour) {
-		t.Fatalf("cell 11 should be alpha's highlighted cr-2 ◆: %q", c)
+	if c := rawCell(t, m, "alpha", 58); !strings.Contains(c, "◆") || !strings.Contains(c, highlight) || !strings.Contains(c, alphaColour) {
+		t.Fatalf("cell 58 should be alpha's highlighted cr-2 ◆: %q", c)
 	}
 
-	// ← moves to +24:00, cell 4: cr-1 there is highlighted, cr-2 is now ahead and dimmed.
+	// ← moves to +24:00, cell 24: cr-1 there is highlighted, cr-2 is now ahead and dimmed.
 	m = send(m, key("left"))
-	if c := rawCell(t, m, "alpha", 4); !strings.Contains(c, "◆") || !strings.Contains(c, highlight) || !strings.Contains(c, alphaColour) {
-		t.Fatalf("cell 4 should be alpha's highlighted cr-1 ◆: %q", c)
+	if c := rawCell(t, m, "alpha", 24); !strings.Contains(c, "◆") || !strings.Contains(c, highlight) || !strings.Contains(c, alphaColour) {
+		t.Fatalf("cell 24 should be alpha's highlighted cr-1 ◆: %q", c)
 	}
-	if c := rawCell(t, m, "alpha", 11); !strings.Contains(c, "◆") || !strings.Contains(c, dim) || strings.Contains(c, highlight) {
+	if c := rawCell(t, m, "alpha", 58); !strings.Contains(c, "◆") || !strings.Contains(c, dim) || strings.Contains(c, highlight) {
 		t.Fatalf("cr-2 after the time point should be dimmed and no longer highlighted: %q", c)
 	}
-	if c := rawCell(t, m, "beta", 4); !strings.Contains(c, highlight) {
-		t.Fatalf("the time point's column should be highlighted across every row: %q", c)
+	if c := rawCell(t, m, "beta", 24); !strings.Contains(c, highlight) {
+		t.Fatalf("the time point's cell should be highlighted in every block: %q", c)
+	}
+	if c := rawCell(t, m, "alpha", 25); !strings.Contains(c, dim) {
+		t.Fatalf("the cell after the time point, the next row down, should be dimmed: %q", c)
 	}
 }
 
 func TestMetricKeyReShadesTheHeatmap(t *testing.T) {
-	// alpha's +0:00 call (cell 0) is heavy in output, its +12:00 call (cell 2) in cache reads.
+	// alpha's +0:00 call (cell 0) is heavy in output, its +12:00 call (cell 12) in cache reads.
 	snap := progressSnapshot()
 	alpha := snap.Projects["alpha"]
 	alpha.Rows = append([]collect.Row{}, alpha.Rows...)
@@ -943,15 +931,15 @@ func TestMetricKeyReShadesTheHeatmap(t *testing.T) {
 	alpha.Rows[1].Usage = collect.Usage{Output: 10, CacheRead: 100000}
 	snap.Projects["alpha"] = alpha
 
-	// Output is the fourth Metric: cell 0 holds 1000 of the largest 1000, cell 2 only 10.
-	c := cells(progressLine(t, screen(send(showing(snap, refreshedAt), key("m"), key("m"), key("m"))), "alpha"))
-	if c[0] != '█' || c[2] == '█' {
-		t.Fatalf("under output cell 0 should be the darkest and cell 2 not: %q", string(c))
+	// Output is the fourth Metric: cell 0 holds 1000 of the largest 1000, cell 12 only 10.
+	b := block(t, screen(send(showing(snap, refreshedAt), key("m"), key("m"), key("m"))), "alpha")
+	if gridCell(b, 5, 0) != '█' || gridCell(b, 5, 12) == '█' {
+		t.Fatalf("under output cell 0 should be the darkest and cell 12 not:\n%s", strings.Join(b, "\n"))
 	}
-	// Cache read is the second: cell 2 holds 100000, cell 0 only 10.
-	c = cells(progressLine(t, screen(send(showing(snap, refreshedAt), key("m"))), "alpha"))
-	if c[2] != '█' || c[0] == '█' {
-		t.Fatalf("under cache read cell 2 should be the darkest and cell 0 not: %q", string(c))
+	// Cache read is the second: cell 12 holds 100000, cell 0 only 10.
+	b = block(t, screen(send(showing(snap, refreshedAt), key("m"))), "alpha")
+	if gridCell(b, 5, 12) != '█' || gridCell(b, 5, 0) == '█' {
+		t.Fatalf("under cache read cell 12 should be the darkest and cell 0 not:\n%s", strings.Join(b, "\n"))
 	}
 }
 
@@ -993,11 +981,15 @@ func TestProgressPanelFitsTheSmallestTerminal(t *testing.T) {
 	if !strings.Contains(s, "每格") {
 		t.Fatalf("the cell length should stay on the Progress panel's border:\n%s", s)
 	}
+	// The middle row grows to hold every block: gamma's is the last, under the other two.
+	if b := block(t, s, "gamma"); !strings.HasPrefix(strings.TrimSpace(b[3]), "│") {
+		t.Fatalf("all three blocks should fit:\n%s", strings.Join(progressLines(s), "\n"))
+	}
 }
 
 func TestHidingAKindDoesNotRescaleTheHeatmap(t *testing.T) {
 	// alpha's commit at +1:40:00 is past its last call and carries cr-3. Reaching it takes
-	// 21 five-minute cells or 11 ten-minute ones, and 15 fit.
+	// 101 one-minute cells or 51 two-minute ones, and 80 fit.
 	snap := progressSnapshot()
 	alpha := snap.Projects["alpha"]
 	alpha.Events = []collect.Event{{TS: "2026-01-01T11:40:00Z", Kind: "commit", Actor: "git", Text: "abc feat: done"}}
@@ -1007,11 +999,11 @@ func TestHidingAKindDoesNotRescaleTheHeatmap(t *testing.T) {
 	shown := screen(showing(snap, refreshedAt))
 	hidden := screen(send(showing(snap, refreshedAt), key("8")))
 	for _, s := range []string{shown, hidden} {
-		if r := progressLine(t, s, "每格"); !strings.Contains(r, "每格 10 分") {
-			t.Fatalf("+1:40:00 needs 11 ten-minute cells whether commits show or not: %q", r)
+		if r := progressLine(t, s, "每格"); !strings.Contains(r, "每格 2 分") {
+			t.Fatalf("+1:40:00 needs 51 two-minute cells whether commits show or not: %q", r)
 		}
-		if got := diamonds(progressLine(t, s, "alpha")); !slices.Contains(got, 10) {
-			t.Fatalf("cr-3 at +1:40:00 should stay in cell 10 with commits hidden, got ◆ at %v", got)
+		if got := gridDiamonds(block(t, s, "alpha"), 5); !slices.Contains(got, 50) {
+			t.Fatalf("cr-3 at +1:40:00 should stay in cell 50 with commits hidden, got ◆ at %v", got)
 		}
 	}
 }
@@ -1284,5 +1276,95 @@ func TestCollectedSubagentsAreToldApartInTheSingleProjectHeatmap(t *testing.T) {
 		if !strings.Contains(lines, label) {
 			t.Fatalf("the heatmap should label %q in full:\n%s", label, lines)
 		}
+	}
+}
+
+// runSnapshot is a 19-hour run shaped like the real one: tdd-arena-matt calls at
+// +0:00, +1:00, +2:00, +3:00 and +18:59, each weighted output × 5; tdd-arena-poteto
+// calls at +0:00 and +4:00. matt reaches phase-1, cr-1…cr-4 at +1:39, +2:05, +2:23,
+// +3:06 and +3:44. The newest stop is +18:59.
+func runSnapshot() collect.Snapshot {
+	out := func(ts string, n int64) collect.Row { return row(ts, collect.Usage{Output: n}) }
+	tag := func(name, ts string) collect.Tag { return collect.Tag{Name: name, TS: ts} }
+	return collect.Snapshot{
+		Weights: collect.Weights,
+		Order:   []string{"tdd-arena-matt", "tdd-arena-poteto"},
+		Base:    "main",
+		Projects: map[string]collect.ProjectData{
+			"tdd-arena-matt": {
+				Rows: []collect.Row{out("2026-01-01T10:00:00Z", 100), out("2026-01-01T11:00:00Z", 100),
+					out("2026-01-01T12:00:00Z", 100), out("2026-01-01T13:00:00Z", 100), out("2026-01-02T04:59:00Z", 100)},
+				Sources: []collect.SourceTotal{source("main", 500)},
+				Tags: []collect.Tag{tag("matt/phase-1", "2026-01-01T11:39:00Z"), tag("matt/cr-1", "2026-01-01T12:05:00Z"),
+					tag("matt/cr-2", "2026-01-01T12:23:00Z"), tag("matt/cr-3", "2026-01-01T13:06:00Z"), tag("matt/cr-4", "2026-01-01T13:44:00Z")},
+			},
+			"tdd-arena-poteto": {
+				Rows:    []collect.Row{out("2026-01-01T10:00:00Z", 100), out("2026-01-01T14:00:00Z", 100)},
+				Sources: []collect.SourceTotal{source("main", 200)},
+			},
+		},
+	}
+}
+
+// block is the four Progress panel lines of the named Project's grid block, the
+// first carrying its label.
+func block(t *testing.T, s, name string) []string {
+	t.Helper()
+	lines := progressLines(s)
+	for i, line := range lines {
+		if strings.Contains(line, "│ "+name+" ") && i+4 <= len(lines) {
+			return lines[i : i+4]
+		}
+	}
+	t.Fatalf("no grid block for %s:\n%s", name, strings.Join(lines, "\n"))
+	return nil
+}
+
+// gridCell is cell k of a grid block beside a labelW-wide label: column k ÷ 4, row k mod 4.
+func gridCell(b []string, labelW, k int) rune {
+	c := heatCells(b[k%4], labelW)
+	if k/4 >= len(c) {
+		return ' '
+	}
+	return c[k/4]
+}
+
+// gridDiamonds are the cells of a grid block holding a ◆, in cell order.
+func gridDiamonds(b []string, labelW int) []int {
+	var at []int
+	for k := range 4 * len(heatCells(b[0], labelW)) {
+		if gridCell(b, labelW, k) == '◆' {
+			at = append(at, k)
+		}
+	}
+	return at
+}
+
+func TestGridPutsMilestonesMinutesApartInTheirOwnCells(t *testing.T) {
+	// 19 columns beside the 6-wide label hold 76 cells. +18:59 fits in 76 fifteen-minute
+	// cells (cell 75) but would need 114 ten-minute ones. In 15-minute cells
+	// +1:39 is cell 6 (column 1, row 2), +2:05 cell 8 (column 2, row 0), +2:23 cell 9
+	// (column 2, row 1), +3:06 cell 12 (column 3, row 0) and +3:44 cell 14 (column 3, row 2).
+	s := screen(showing(runSnapshot(), refreshedAt))
+
+	if got := gridDiamonds(block(t, s, "matt"), 6); !slices.Equal(got, []int{6, 8, 9, 12, 14}) {
+		t.Fatalf("matt's five Milestones should sit in cells 6, 8, 9, 12 and 14, got ◆ at %v:\n%s", got, strings.Join(block(t, s, "matt"), "\n"))
+	}
+	if r := progressLine(t, s, "每格"); !strings.Contains(r, "每格 15 分") {
+		t.Fatalf("four cells a column should take 15-minute cells where one row would need hours: %q", r)
+	}
+	// Calls at +3:00 (cell 12) and +18:59 (cell 75) with the night between: cells 15 to 74 blank.
+	b := block(t, s, "matt")
+	for k := 15; k < 75; k++ {
+		if c := gridCell(b, 6, k); c != ' ' {
+			t.Fatalf("cell %d is in the overnight pause and should be blank, got %q:\n%s", k, c, strings.Join(b, "\n"))
+		}
+	}
+	if gridCell(b, 6, 75) == ' ' {
+		t.Fatalf("cell 75 holds the +18:59 call:\n%s", strings.Join(b, "\n"))
+	}
+	// 76 cells make 19 columns; the last starts at cell 72, +18:00:00.
+	if r := progressLine(t, s, "+0:00"); !regexp.MustCompile(`\+0:00 +\+18:00:00`).MatchString(r) {
+		t.Fatalf("the axis should read the first and last columns' Elapsed time: %q", r)
 	}
 }
