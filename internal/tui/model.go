@@ -1,7 +1,7 @@
 // Package tui is the terminal dashboard: five always-visible panels in the style
 // of btop. The Gap panel leads, then the Gap over Elapsed time beside the
 // Progress heatmap and the per-Source breakdown, then one timeline column per
-// Project. The chart cursor, the heatmap's highlighted column and every timeline
+// Project. The chart cursor, the heatmap's highlighted cell and every timeline
 // column follow one shared Elapsed time point. With exactly one Project there is
 // nothing to compare, so the Gap panel lists every Metric, the chart plots the
 // main agent's Context size, and the heatmap has a row per Source.
@@ -478,7 +478,7 @@ func sourceLabel(r sourceRow) string {
 const milestoneLabel = "里程碑"
 
 // progressPanel is a heatmap of usage over Elapsed time with Milestones marked,
-// above a legend of when each Project reached each Milestone. Projects are
+// above the Leg table. Projects are
 // compared on a grid, a block of four rows each; one Project alone gets a
 // Milestone row above a row per Source, a cell per column.
 func (m Model) progressPanel(w, h int) string {
@@ -491,23 +491,99 @@ func (m Model) progressPanel(w, h int) string {
 		body, step = m.projectGrid(w-4, ms)
 	}
 
-	room := h - 2 - len(body)
-	for _, x := range ms {
-		if room <= 0 {
-			break
-		}
-		entry := x.name
-		for i, ok := range x.seen {
-			if ok {
-				entry += " " + m.color(i).Render(elapsed(x.at[i]))
-			} else {
-				entry += " —"
+	table := m.legTable(ms)
+	body = append(body, table[:min(len(table), max(0, h-2-len(body)))]...)
+	return panel(w, h, "3 進度 · "+metrics[m.metric].label, "", muted.Render("每格 "+cellLabel(step)), body)
+}
+
+// pointRow heads the Leg table: the Leg each Project has under way at the time point.
+const pointRow = "→ 時間點"
+
+// legTable is the pointRow, then a row per Milestone newest first: each Project's
+// Elapsed time at it and, for a shared Milestone, the usage of the Leg it ended,
+// shaded on one scale. A Project dims where it reached the Milestone after the
+// time point; a Leg's usage is always the whole Leg, so rows keep their values
+// while the time point moves.
+func (m Model) legTable(ms []milestone) []string {
+	metric := metrics[m.metric].key
+	n := len(m.snap.Order)
+	calls := make([][]call, n)
+	for i := range n {
+		calls[i] = m.calls(i)
+	}
+	// Shared over all the data, not at the time point, so rows don't come and go while stepping.
+	shared := make([]bool, len(ms))
+	for k, x := range ms {
+		shared[k] = true
+		for i := range n {
+			if calls[i] != nil && !x.seen[i] {
+				shared[k] = false
 			}
 		}
-		body = append(body, entry)
-		room--
 	}
-	return panel(w, h, "3 進度 · "+metrics[m.metric].label, "", muted.Render("每格 "+cellLabel(step)), body)
+
+	legs := make([][]float64, len(ms))
+	for k := range legs {
+		legs[k] = make([]float64, n)
+	}
+	underway := make([]float64, n)
+	top := 0.0
+	for i := range n {
+		if calls[i] == nil {
+			continue
+		}
+		// Cut in this Project's own order of reaching them, so no Leg is negative.
+		var ends []int
+		for k := range ms {
+			if shared[k] {
+				ends = append(ends, k)
+			}
+		}
+		sort.SliceStable(ends, func(a, b int) bool { return ms[ends[a]].at[i] < ms[ends[b]].at[i] })
+		// A Milestone before the first call cuts nothing: no call is at or before it.
+		spent, since := 0.0, 0.0
+		for _, k := range ends {
+			u := upTo(calls[i], metric, ms[k].at[i])
+			legs[k][i], spent = u-spent, u
+			if ms[k].at[i] <= m.point {
+				since = u
+			}
+			top = math.Max(top, legs[k][i])
+		}
+		underway[i] = upTo(calls[i], metric, m.point) - since
+		top = math.Max(top, underway[i])
+	}
+	usage := func(v float64) string { return shade(v, top) + human(v) }
+
+	line := pointRow
+	for i := range n {
+		if calls[i] == nil {
+			line += " —"
+		} else {
+			line += " " + m.color(i).Render(usage(underway[i]))
+		}
+	}
+	out := []string{line}
+	for k, x := range ms {
+		line := x.name
+		for i := range n {
+			if !x.seen[i] {
+				line += " —"
+				continue
+			}
+			entry := elapsed(x.at[i])
+			if shared[k] {
+				entry += " " + usage(legs[k][i])
+			}
+			style := m.color(i)
+			if x.at[i] > m.point {
+				style = muted
+			}
+			line += " " + style.Render(entry)
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 // bySource is whether the heatmap has a row per Source: one Project with calls.

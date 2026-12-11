@@ -834,11 +834,14 @@ func TestProgressPanelListsMilestonesMatchedByName(t *testing.T) {
 			t.Fatalf("panels should be numbered in reading order, missing %q:\n%s", title, s)
 		}
 	}
-	if r := progressLine(t, s, "cr-1"); !strings.Contains(r, "cr-1 +24:00 +5:00") {
-		t.Fatalf("a/cr-1 and b/cr-1 should be one Milestone with both Elapsed times: %q", r)
-	}
-	if r := progressLine(t, s, "cr-2"); !strings.Contains(r, "cr-2 +58:00 —") {
-		t.Fatalf("beta has not reached cr-2 and should read —: %q", r)
+	// Weighted 5 a call. cr-1 is the one Milestone both reached: alpha's Leg holds its
+	// calls at +0:00, +12:00 and +24:00 (15, █ as the largest), beta's +0:00 and +5:00
+	// (10, ceil(10 ÷ 15 × 4) = 3, ▓). cr-2 and setup are alpha's alone.
+	s = tallProgress(showing(progressSnapshot(), refreshedAt))
+	for _, want := range []string{"cr-2 +58:00 —", "cr-1 +24:00 █15 +5:00 ▓10", "setup -5:00 —"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("a/cr-1 and b/cr-1 should be one Milestone; the table should read %q:\n%s", want, s)
+		}
 	}
 }
 
@@ -953,8 +956,15 @@ func TestProjectWithoutCallsHasNoHeatmapRow(t *testing.T) {
 	if r := progressLine(t, s, "beta"); !strings.Contains(r, "還沒有資料") || strings.ContainsAny(r, "◆░▒▓█") {
 		t.Fatalf("beta has no calls and its row should say it has no data: %q", r)
 	}
-	if r := progressLine(t, s, "cr-1"); !strings.Contains(r, "cr-1 +24:00 —") {
-		t.Fatalf("without Elapsed time beta has reached no Milestone: %q", r)
+	// Without calls beta has no Elapsed time and reaches no Milestone, and is left out
+	// of deciding which are shared: alpha's every Milestone ends a Leg. setup, before
+	// its first call, ends an empty one; cr-1 one of 15 (█); cr-2 one of 5,
+	// ceil(5 ÷ 15 × 4) = 2, ▒. Since cr-2, at the time point, nothing.
+	s = tallProgress(showing(snap, refreshedAt))
+	for _, want := range []string{"→ 時間點  0 —", "cr-2 +58:00 ▒5 —", "cr-1 +24:00 █15 —", "setup -5:00  0 —"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("beta should read — and not stop cr-1 being shared; want %q:\n%s", want, s)
+		}
 	}
 }
 
@@ -1366,5 +1376,153 @@ func TestGridPutsMilestonesMinutesApartInTheirOwnCells(t *testing.T) {
 	// 76 cells make 19 columns; the last starts at cell 72, +18:00:00.
 	if r := progressLine(t, s, "+0:00"); !regexp.MustCompile(`\+0:00 +\+18:00:00`).MatchString(r) {
 		t.Fatalf("the axis should read the first and last columns' Elapsed time: %q", r)
+	}
+}
+
+// legSnapshot: tdd-arena-matt calls at +0:00, +0:30, +1:00 and +1:30, weighted
+// output × 5 = 500, 1000, 2000 and 4000; tdd-arena-poteto at +0:00, +0:20, +0:40 and
+// +1:20, weighted 50, 100, 200 and 400. Both reach p1 (matt +0:45, poteto +0:50) and
+// p2 (matt +1:15, poteto +1:25); only poteto tags pre, at +0:10. The newest stop is +1:30.
+func legSnapshot() collect.Snapshot {
+	out := func(ts string, n int64) collect.Row { return row(ts, collect.Usage{Output: n}) }
+	tag := func(name, ts string) collect.Tag { return collect.Tag{Name: name, TS: ts} }
+	return collect.Snapshot{
+		Weights: collect.Weights,
+		Order:   []string{"tdd-arena-matt", "tdd-arena-poteto"},
+		Base:    "main",
+		Projects: map[string]collect.ProjectData{
+			"tdd-arena-matt": {
+				Rows: []collect.Row{out("2026-01-01T10:00:00Z", 100), out("2026-01-01T10:00:30Z", 200),
+					out("2026-01-01T10:01:00Z", 400), out("2026-01-01T10:01:30Z", 800)},
+				Sources: []collect.SourceTotal{source("main", 1500)},
+				Tags:    []collect.Tag{tag("matt/p1", "2026-01-01T10:00:45Z"), tag("matt/p2", "2026-01-01T10:01:15Z")},
+			},
+			"tdd-arena-poteto": {
+				Rows: []collect.Row{out("2026-01-01T11:00:00Z", 10), out("2026-01-01T11:00:20Z", 20),
+					out("2026-01-01T11:00:40Z", 40), out("2026-01-01T11:01:20Z", 80)},
+				Sources: []collect.SourceTotal{source("main", 150)},
+				Tags: []collect.Tag{tag("poteto/pre", "2026-01-01T11:00:10Z"), tag("poteto/p1", "2026-01-01T11:00:50Z"),
+					tag("poteto/p2", "2026-01-01T11:01:25Z")},
+			},
+		},
+	}
+}
+
+// tall is a 140×40 terminal, where the Progress panel is wide enough for a Leg
+// table row of two Projects and tall enough for several rows under the grid.
+func tall(m tea.Model) tea.Model { return send(m, tea.WindowSizeMsg{Width: 140, Height: 40}) }
+
+// tallProgress is the Progress panel's slice of every line of m at 140×40.
+func tallProgress(m tea.Model) string {
+	from := Model{width: 140}.chartWidth()
+	to := from + Model{width: 140}.progressWidth()
+	var out []string
+	for _, line := range strings.Split(screen(tall(m)), "\n") {
+		out = append(out, ansi.Cut(line, from, to))
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestLegsAreCutOnlyAtMilestonesEverySideReached(t *testing.T) {
+	// At +1:30 the table's largest usage is matt's 4000 since p2. Shades are
+	// ceil(v ÷ 4000 × 4): matt's p1 Leg 500 + 1000 = 1500 is ▒, p2 2000 is ▒; poteto's
+	// p1 Leg is 50 + 100 + 200 = 350 (░), its call before pre included, and p2 400 (░).
+	// Since p2, at +1:30, matt has spent 4000 (█) and poteto nothing.
+	s := tallProgress(showing(legSnapshot(), refreshedAt))
+
+	for _, want := range []string{"→ 時間點 █4.0k  0", "p2 +1:15 ▒2.0k +1:25 ░400", "p1 +0:45 ▒1.5k +0:50 ░350"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("the Leg table should read %q:\n%s", want, s)
+		}
+	}
+	if r := lineWith(t, s, "pre "); !strings.Contains(r, "pre — +0:10 ") || strings.ContainsAny(r, "░▒▓█") {
+		t.Fatalf("pre, only poteto's, should list a time for poteto, — for matt, and no usage: %q", r)
+	}
+	if strings.Index(s, "→ 時間點") > strings.Index(s, "p2 ") || strings.Index(s, "p2 ") > strings.Index(s, "p1 ") ||
+		strings.Index(s, "p1 ") > strings.Index(s, "pre ") {
+		t.Fatalf("the table should read → 時間點, then Milestones newest first:\n%s", s)
+	}
+}
+
+func TestLegUsagesFollowTheMetric(t *testing.T) {
+	// Output is the fourth Metric. matt: p1 100 + 200 = 300, p2 400, since p2 800, the
+	// largest; poteto: p1 10 + 20 + 40 = 70, p2 80, since p2 nothing. Shades against 800:
+	// 300 and 400 are ▒, 70 and 80 ░.
+	s := tallProgress(send(showing(legSnapshot(), refreshedAt), key("m"), key("m"), key("m")))
+
+	for _, want := range []string{"→ 時間點 █800  0", "p2 +1:15 ▒400 +1:25 ░80", "p1 +0:45 ▒300 +0:50 ░70"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("under output the Leg table should read %q:\n%s", want, s)
+		}
+	}
+}
+
+func TestPointRowReadsTheLegUnderWayAtTheTimePoint(t *testing.T) {
+	// ← moves to +1:20. matt passed p2 at +1:15 and has called nothing since; poteto
+	// reaches p2 only at +1:25, so its Leg under way runs from p1 at +0:50: its +1:20
+	// call, 400. The largest in the table is now matt's p2 Leg, 2000: 400 is ░.
+	m := send(showing(legSnapshot(), refreshedAt), key("left"))
+	s := tallProgress(m)
+
+	if !strings.Contains(s, "→ 時間點  0 ░400") {
+		t.Fatalf("at +1:20 the point row should read matt 0 and poteto 400:\n%s", s)
+	}
+	// Leg usages are whole Legs and don't change with the time point.
+	if r := lineWith(t, s, "p2 "); !strings.Contains(r, "2.0k") || !strings.Contains(r, "400") {
+		t.Fatalf("p2's Legs should still read 2.0k and 400 at +1:20: %q", r)
+	}
+
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+	raw := lineWith(t, tall(m).View(), "p2", "+1:15")
+	if !strings.Contains(raw, "38;5;245m+1:25") || !strings.Contains(raw, "38;5;39m+1:15") {
+		t.Fatalf("at +1:20 poteto's p2 at +1:25 should be dimmed and matt's at +1:15 not: %q", raw)
+	}
+}
+
+func TestLegsFollowEachProjectsOwnOrderOfMilestones(t *testing.T) {
+	// poteto reaches p2 at +0:30, before p1 at +0:50: its p2 Leg is 50 + 100 = 150 and
+	// its p1 Leg the +0:40 call, 200, where cutting in matt's order would leave p2 at
+	// 150 − 350 = −200. matt is unchanged: p1 1500, p2 2000, since p2 4000.
+	snap := legSnapshot()
+	poteto := snap.Projects["tdd-arena-poteto"]
+	poteto.Tags = []collect.Tag{{Name: "poteto/p1", TS: "2026-01-01T11:00:50Z"}, {Name: "poteto/p2", TS: "2026-01-01T11:00:30Z"}}
+	snap.Projects["tdd-arena-poteto"] = poteto
+	s := tallProgress(showing(snap, refreshedAt))
+
+	for _, want := range []string{"p1 +0:45 ▒1.5k +0:50 ░200", "p2 +1:15 ▒2.0k +0:30 ░150"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("the Leg table should read %q:\n%s", want, s)
+		}
+	}
+	if neg := regexp.MustCompile(`[ ░▒▓█]-\d`).FindString(s); neg != "" {
+		t.Fatalf("no Leg should be negative, found %q:\n%s", neg, s)
+	}
+}
+
+func TestSingleProjectLegTableEndsALegAtEveryMilestone(t *testing.T) {
+	// Weighted output × 5: main 2000 at +0:00, sub: a 1000, sub: b 750 and sub: c 500 up
+	// to cr-1 at +3:00 make its Leg 4250 (█); sub: d 400, e 200 and f 150 after it
+	// make 750 under way at +6:00, ceil(750 ÷ 4250 × 4) = 1, ░.
+	s := tallProgress(showing(sourcesOverTime(), refreshedAt))
+
+	if !strings.Contains(s, "→ 時間點 ░750") || !strings.Contains(s, "cr-1 +3:00 █4.2k") {
+		t.Fatalf("one Project's every Milestone should end a Leg:\n%s", s)
+	}
+	if !strings.Contains(s, "│ 里程碑") || !strings.Contains(s, "│ main") {
+		t.Fatalf("the single-Project heatmap should keep its Milestone row and a row per Source:\n%s", s)
+	}
+}
+
+func TestCollectedProjectsShowTheLegTable(t *testing.T) {
+	both := collected(t)
+	alone := collected(t)
+	alone.Order = []string{"alpha"}
+
+	for _, snap := range []collect.Snapshot{both, alone} {
+		if s := strings.Join(progressLines(screen(showing(snap, refreshedAt))), "\n"); !strings.Contains(s, "│ → 時間點 ") {
+			t.Fatalf("the Leg table should head the space under the heatmap at 100×30:\n%s", s)
+		}
 	}
 }

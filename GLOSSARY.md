@@ -48,6 +48,10 @@ _Avoid_: Run time, offset
 A stage that the Projects mark with git tags of the same name after the last `/` (`matt/cr-3` and `poteto/cr-3` are Milestone `cr-3`). A Project reaches it at the commit time of the commit its tag points to, read as Elapsed time.
 _Avoid_: Checkpoint, stage, tag (for the matched set)
 
+**Leg**:
+A Project's run from one shared Milestone to the next, or from Elapsed time 0 to the first; a shared Milestone is one every Project with calls has reached. Its usage is what the Project spent in between, so Projects are compared Leg by Leg. A Milestone only some Projects reached does not end a Leg.
+_Avoid_: Stage, phase, segment
+
 **Context size**:
 The tokens sent to the model in one API call: input plus cache read plus cache write. It grows as a Session goes on and drops after a compaction or `/clear`.
 _Avoid_: Context length, window, prompt size
