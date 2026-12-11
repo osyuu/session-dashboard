@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -804,12 +805,18 @@ func progressSnapshot() collect.Snapshot {
 	}
 }
 
-// progressLines is the Progress panel's slice of every screen line: at 100 columns
-// it sits after the 45-column chart and is 25 columns wide.
+// progressFrom and progressTo are the Progress panel's columns on the 100-column
+// terminal that showing renders, taken from the layout so a new split moves them too.
+var (
+	progressFrom = Model{width: 100}.chartWidth()
+	progressTo   = progressFrom + Model{width: 100}.progressWidth()
+)
+
+// progressLines is the Progress panel's slice of every screen line.
 func progressLines(s string) []string {
 	var out []string
 	for _, line := range strings.Split(s, "\n") {
-		out = append(out, ansi.Cut(line, 45, 70))
+		out = append(out, ansi.Cut(line, progressFrom, progressTo))
 	}
 	return out
 }
@@ -835,8 +842,14 @@ func TestProgressPanelListsMilestonesMatchedByName(t *testing.T) {
 	}
 }
 
-// cells is a heatmap row's cells: what follows "│ ", the 5-wide label and a space.
-func cells(row string) []rune { return []rune(row)[2+5+1:] }
+// heatCells is a heatmap row's cells: what follows "│ ", a label labelW columns
+// wide and a space. It cuts by display width, since labels such as 里程碑 are wide.
+func heatCells(row string, labelW int) []rune {
+	return []rune(ansi.Cut(row, 2+labelW+1, ansi.StringWidth(row)))
+}
+
+// cells is a comparison heatmap row's cells, beside a 5-wide Project label.
+func cells(row string) []rune { return heatCells(row, 5) }
 
 func diamonds(row string) []int {
 	var at []int
@@ -887,8 +900,9 @@ var styledText = regexp.MustCompile(`\x1b\[[0-9;]*m[^\x1b]+`)
 func rawCell(t *testing.T, m tea.Model, name string, k int) string {
 	t.Helper()
 	for _, line := range strings.Split(m.View(), "\n") {
-		if strings.Contains(ansi.Strip(ansi.Cut(line, 45, 70)), "│ "+name) {
-			return styledText.FindString(ansi.Cut(line, 45+2+5+1+k, 45+2+5+1+k+1))
+		if strings.Contains(ansi.Strip(ansi.Cut(line, progressFrom, progressTo)), "│ "+name) {
+			at := progressFrom + 2 + 5 + 1 + k
+			return styledText.FindString(ansi.Cut(line, at, at+1))
 		}
 	}
 	t.Fatalf("no heatmap row for %s", name)
@@ -1060,7 +1074,7 @@ func contextSnapshot() collect.Snapshot {
 
 func TestSingleProjectChartReadsTheContextSizeAtTheTimePoint(t *testing.T) {
 	m := showing(contextSnapshot(), refreshedAt)
-	border := func(m tea.Model) string { return ansi.Cut(lineWith(t, screen(m), "2 Context"), 0, 45) }
+	border := func(m tea.Model) string { return ansi.Cut(lineWith(t, screen(m), "2 Context"), 0, progressFrom) }
 
 	if r := border(m); !strings.HasPrefix(r, "╭") || !regexp.MustCompile(`\+0:30 +200 `).MatchString(r) || strings.Contains(r, "加權") {
 		t.Fatalf("the border should read +0:30 and the /clear's drop to 200, naming no Metric: %q", r)
@@ -1094,9 +1108,8 @@ func sourcesOverTime() collect.Snapshot {
 	return snap
 }
 
-// sourceCells is a single-Project heatmap row's cells: what follows "│ ", the 6-wide label and a space.
-// It cuts by display width, since 里程碑 and 其他 are wide.
-func sourceCells(row string) []rune { return []rune(ansi.Cut(row, 2+6+1, ansi.StringWidth(row))) }
+// sourceCells is a single-Project heatmap row's cells, beside the 6-wide 里程碑 label.
+func sourceCells(row string) []rune { return heatCells(row, 6) }
 
 func TestSingleProjectHeatmapHasARowPerSourceUnderAMilestoneRow(t *testing.T) {
 	// The panel fits 14 one-minute cells, so each call sits in the cell of its minute.
@@ -1223,5 +1236,53 @@ func TestSingleProjectWithoutCallsSaysSo(t *testing.T) {
 	}
 	if r := lineWith(t, s, "2 Context"); !strings.HasPrefix(r, "╭") {
 		t.Fatalf("the chart should still be titled 2 Context: %q", r)
+	}
+}
+
+// collected is the Snapshot the Collector builds from its own fixture transcripts,
+// so names and shapes are the real ones: subagents are "sub: ticket 03" and
+// "sub: worker 2", not hand-picked short labels. The collect package's parity test
+// keeps the file equal to the Collector's output.
+func collected(t *testing.T) collect.Snapshot {
+	t.Helper()
+	b, err := os.ReadFile("../collect/testdata/golden.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap collect.Snapshot
+	if err := json.Unmarshal(b, &snap); err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+func TestCollectedProjectsFitTheSmallestTerminal(t *testing.T) {
+	both := collected(t)
+	alone := collected(t)
+	alone.Order = []string{"alpha"}
+
+	for _, snap := range []collect.Snapshot{both, alone} {
+		s := screen(showing(snap, refreshedAt))
+		lines := strings.Split(s, "\n")
+		for _, line := range lines {
+			if w := ansi.StringWidth(line); w > 100 {
+				t.Fatalf("line is %d columns wide, the terminal cuts it at 100: %q", w, line)
+			}
+		}
+		if len(lines) > 30 {
+			t.Fatalf("view is %d lines, taller than the 30-line terminal:\n%s", len(lines), s)
+		}
+	}
+}
+
+func TestCollectedSubagentsAreToldApartInTheSingleProjectHeatmap(t *testing.T) {
+	snap := collected(t)
+	snap.Order = []string{"alpha"}
+
+	lines := strings.Join(progressLines(screen(showing(snap, refreshedAt))), "\n")
+	for _, label := range []string{"│ ticket 03", "│ worker 2"} {
+		if !strings.Contains(lines, label) {
+			t.Fatalf("the heatmap should label %q in full:\n%s", label, lines)
+		}
 	}
 }
